@@ -684,7 +684,7 @@ def test_prefetch_keeps_named_g2_source_after_capacity_wait(
     core = pair.target.kvcr._core
     pools = core._local_dram._pools
     pools.acquire_sources(occupied[:1])
-    pools._capacity_eviction_key = occupied[0]
+    pools._capacity_evictions.add(occupied[0])
     pools.retire_sources(occupied[:1])
     pins = Mock(wraps=pair.source.kvcr._core._request_pin_callback)
     monkeypatch.setattr(pair.source.kvcr._core, "_request_pin_callback", pins)

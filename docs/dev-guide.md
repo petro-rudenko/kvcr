@@ -162,6 +162,235 @@ See the design doc's [Framework-KVCR API](design_overview.md#framework-kvcr-api)
 
 For `kv.prefetch` and `kv.move`, configure the key adapter's reverse lookup at the source and keep polling both peers. See [independent hints](design_overview.md#independent-hints) for the payload and managed-G2 contract.
 
+### Configure G4 storage
+
+G4 is shared KV storage. Local DRAM spills into it, and G4 blocks are not evicted. Configure it on the runner with `G4Options`:
+
+```python
+from pathlib import Path
+
+from kvcr.config import G4FileOptions, G4Options, KVCRBackendConfigs
+
+backend_configs = KVCRBackendConfigs(
+    local_dram=local_dram,
+    g4=G4Options(
+        file=G4FileOptions(root=Path("/mnt/kvcr-g4")),
+    ),
+)
+```
+
+The runner requires one local DRAM pool. Each stored block is one contiguous
+host block, and its payload must be the same length as the pool slot. A block
+is identified by its hash, a `BlockKey`. File and OBJ payloads have no header.
+File names are `<root>/<prefix>/<version>/<block size>/` plus the `DIR_LAYOUT`
+slices of the block-key hash (`2b:2b:` by default). Object names are
+`<prefix>/raw-v1/<block size>/...`. An empty prefix omits that segment. The
+prefix is `SharedBlockId.prefix`. Different sizes never share a path.
+
+Reads, writes, and presence checks run on separate workers with separate NIXL
+agents. A slow read does not hold the check or write lane. A load posts up to
+`max_inflight_reads` transfers before waiting; each transfer carries up to
+`max_read_batch` blocks. OBJ keeps its tail-probe validation path and reads its
+batches sequentially.
+
+| Option | Default | Bound or behavior |
+| --- | --- | --- |
+| `max_read_batch` | 64 | Blocks per read transfer |
+| `max_inflight_reads` | 4 | Concurrent POSIX read transfers within a load |
+| `max_pending_fills` | 16 | Combined managed fills and direct delivery jobs |
+| `max_pending_read_bytes` | 64 GiB | Combined queued and active read payloads |
+| `max_pending_queries` | 16 | Presence-check jobs |
+| `max_pending_query_keys` | 65,536 | Keys across all pending checks, including a growing batch |
+| `max_cached_keys` | 4,096 | One-second presence-cache entries |
+| `max_persisted_keys` | 65,536 | Remembered successful writes and reads |
+| `max_inflight_writes` | 16 | Blocks in active write transfers |
+| `spill_ahead_blocks` | 16 | Spill window started when a full G2 pool needs capacity |
+| `direct_delivery` | `True` | Read directly into contiguous local framework CPU destinations |
+| `trust_own_writes` | `False` | Skip presence checks for remembered persisted keys |
+
+`fetch()` still populates managed G2 and returns a release handle. Eligible
+`deliver()` calls read into the framework's registered CPU buffer without
+allocating G2 slots or copying through G2. Other destinations use managed
+staging; `direct_delivery=False` selects that path for all deliveries. A direct
+delivery creates no G2 residency for another worker to fetch. Framework CPU
+regions and G2 are registered once before transfers start.
+
+When a full G2 pool needs capacity, KVCR starts several spills instead of making
+each new block wait for its own write. The window is capped by
+`spill_ahead_blocks`, `max_inflight_writes`, and a quarter of the G2 pool
+(at least one block). Existing waiter ordering and source claims are retained.
+Spills have their own queue timeout, independent of the waiting operation's
+deadline. Expired queued spills are removed individually; posted write batches
+receive a fresh storage timeout, so one expired neighbor cannot fail the batch.
+
+A presence check runs in the background. Admitted keys return `(FETCHING, G4)`
+until checked. An absent key returns `MISS`, cached for one second. Saturated
+checks and checks exceeding `operation_timeout_ms` also permit recomputation
+by returning `MISS`; event counters distinguish these from confirmed absence.
+
+Failing or hung storage is bounded three ways. A check that fails with a batch
+error is retried in halves only until `operation_timeout_ms` has passed;
+the keys left over report `check_failed` (`timeout`). A storage call still
+running after `operation_timeout_ms` counts as stalled (event `check_stalled`),
+and while it runs new keys get `MISS` at once instead of queueing behind it
+(`check_skipped_stalled`). After three consecutive failed or stalled checks a
+breaker opens: queries return `MISS` without calling storage
+(`check_skipped_breaker`) and reads are refused (`read_skipped_breaker`). After
+1 s one probe check runs (`breaker_probe`). A successful probe closes the
+breaker (`breaker_closed`); a failed one reopens it with the wait doubled up to
+30 s (`breaker_reopened`). A call that finishes after the timeout never counts
+as a success. A native call that blocks cannot be cancelled, so a hung `stat`
+or HeadObject still occupies the check worker until it returns. Writes and
+reads in flight do not feed the breaker.
+Excess reads fail before starting I/O. Transfers poll every
+`poll_interval_seconds` (default 0.001).
+
+Enable `trust_own_writes` only when the owner retains immutable G4 files or
+objects. Remembered keys then bypass both lookup checks and load prechecks.
+Evicting a remembered G2 copy also avoids rewriting its G4 payload. A failed
+read removes the remembered key, so future lookups check storage again.
+
+`G4FileOptions.use_direct_io` applies `O_DIRECT` to POSIX reads and writes
+together. It is rejected for any other file backend. Block lengths and buffer
+addresses must be page aligned. Invalid block lengths fail initialization;
+unaligned read destinations fail with an `unaligned` storage outcome. KVCR
+passes `ro,direct:` for reads and `rw,create,direct:` for writes in NIXL FILE
+registration metadata. NIXL opens, creates, and closes the files; KVCR creates
+parent directories, chooses random temporary names, and renames completed
+writes into place. Registrations stay alive until native transfers stop and
+cleanup finishes. Standalone byte-based reads and writes allocate aligned
+scratch buffers. For example:
+
+```python
+g4 = G4Options(
+    file=G4FileOptions(root=Path("/mnt/lustre/kvcr"), use_direct_io=True),
+    max_inflight_writes=64,
+    trust_own_writes=True,  # This owner retains immutable G4 payloads.
+)
+```
+
+Spills and reads use `kvcr_transfer_blocks`, `kvcr_transfer_bytes`, and
+`kvcr_duration_seconds` with scopes `g4_spill` and `g4_deliver`; a partly served
+read has result `partial`. `g4_read_queue` and `g4_check_queue` measure wait time;
+`g4_read` and `g4_check` measure service time. `g4_spill_queue` measures write
+queue wait and `g4_write` measures write service. `kvcr_g4_events{reason}` counts
+capacity refusals, query timeouts, skipped checks, missing/error checks, expired
+queued writes, rejected/failed writes, and read failure causes. Wrappers can
+import `G4_EVENTS_METRIC` and register this counter with a `reason` label.
+`kvcr_state` includes pending queries, query keys, fills, direct deliveries,
+read bytes, stores, queued writes, and inflight write blocks. Metrics are
+published through the normal telemetry pipe on the owner thread.
+
+Files are written to temporary names and renamed after the write completes;
+objects use a whole PUT. POSIX normally checks the file size before loading.
+OBJ probes the expected final byte because its presence query does not return
+object size. A destination stays reserved until native I/O stops, including
+when its deadline expires first. The framework receives completion only after
+that point; expired deliveries report `TIMEOUT/deadline`. A missing block
+reports `UNAVAILABLE/not_resident`. Closing a runner with active native I/O
+retains its registrations and reports an error so cleanup can be retried.
+
+`G4LRUPolicy` is the default when G4 is configured and G3 is not; `G4FIFOPolicy`
+is the FIFO form. A local copy is removed only after its G4 write commits, and
+a failed write drops that local copy. Stored G4 blocks are kept.
+
+`G4Storage` can also be constructed directly for standalone queries and reads,
+as shown below. Its `load()` returns Python bytes rather than runner residency.
+
+Pass exactly one backend: a shared directory (`G4FileOptions`) or an object bucket (`G4ObjectOptions`). Callers pass block hashes. Files and objects derive their location from that hash. Bodies contain only raw payload bytes; the layout version, expected size and hash digest are part of the name. Standalone `load()` returns Python bytes from a private buffer. Runner fetches and stores transfer payloads in the pre-registered G2 pool; eligible deliveries read directly into registered framework CPU buffers. A length the backend cannot transfer fails the transfer.
+
+```python
+from pathlib import Path
+
+from kvcr.backends.unmanaged_storage import G4Storage
+from kvcr.config import G4FileOptions
+
+store = G4Storage(
+    agent_name="worker-0-g4",
+    block_size_bytes=4096,
+    file=G4FileOptions(root=Path("/mnt/kvcr-g4")),
+)
+```
+
+File storage uses `G4FileOptions`:
+
+| Field | Meaning |
+| --- | --- |
+| `root` | Mounted shared directory. Startup registers the resolved path in path mode as `ro:<root>` on device id 0. A path NIXL cannot open, including a missing path, fails startup with `nixlBackendError`. On the progress thread, a separate file client named `{nixl_agent_name}-g4` registers `<root>/{nixl_agent_name}-g4_test` as `rw,create:`, which creates that file, then closes the registration and deletes it. That client does not query or load blocks. A missing or unwritable root fails that create. The caller's wait is bounded by `startup_timeout_seconds`. `root` must be a `Path`. |
+| `prefix` | `SharedBlockId.prefix`: one segment of letters, digits, `_`, or `-`, or empty. It is the first directory under `root`. |
+| `backend` | NIXL file backend. `POSIX` is the verified one and the default. A missing plugin fails startup with `RuntimeError`. The worker also opens this backend on its progress agent, which does not query or load blocks. Different options on an already open backend fail startup with `ValueError`. |
+| `backend_options` | String options passed to that backend. POSIX defaults to `use_aio=true` when `use_aio`, `use_uring`, and `use_posix_aio` are all unset. |
+| `use_direct_io` | POSIX only. Default false. When true, reads and writes use `O_DIRECT`. A non-POSIX file backend rejects true. |
+
+File names are `<root>/<prefix>/<version>/<block-size-bytes>/<4 hex>/<4 hex>/<hash tail>`.
+An empty prefix omits that directory.
+`DIR_LAYOUT` (`2b:2b:`) takes the first two SHA-256 bytes as a directory, the
+next two as the next directory, and the remaining bytes as the file name.
+Each file contains exactly one raw payload, with no header. The
+runner supplies the size from its sole G2 pool; standalone `G4Storage` requires a
+positive `block_size_bytes` for files, as for OBJ, and its byte-based `store()`
+accepts only payloads of that size. The query reports the file size, and a file
+shorter than the block is incomplete while a longer one is incompatible. KVCR
+publishes a file by renaming a completed temporary file over that name. Keep
+each published file immutable while readers use it, since a raw payload has no
+embedded identity header. ``raw-v1`` file names and earlier framed files are
+not read.
+
+Object storage uses a non-empty `agent_name`:
+
+```python
+from kvcr.config import G4ObjectOptions
+
+store = G4Storage(
+    agent_name="worker-0-g4",
+    block_size_bytes=4096,
+    obj=G4ObjectOptions(
+        bucket="kvcr-blocks",
+        endpoint="https://s3.example.com",
+        access_key=access_key,
+        secret_key=secret_key,
+        region="us-east-1",
+        prefix="kvcr",
+    ),
+)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `bucket`, `endpoint`, `access_key`, `secret_key` | Required. Passed to the NIXL `OBJ` backend, with `endpoint` as `endpoint_override`. `bucket` is a single path segment. |
+| `region`, `session_token` | Optional OBJ parameters. Empty values are omitted. |
+| `prefix` | `SharedBlockId.prefix`: one segment of letters, digits, `_`, or `-`, or empty. It is the first object-key segment. |
+| `accelerated` | Forwarded as OBJ `accelerated`. |
+| `backend` | NIXL plugin name. Defaults to `OBJ`. |
+| `backend_options` | Extra string options. Omit names already passed above. `endpoint` is sent as `endpoint_override`. |
+
+Object names are `<prefix>/raw-v1/<block-size-bytes>/<hash-digest>` (the
+optional prefix is omitted when empty). Each object contains exactly one raw
+payload. The runner supplies the size from its sole G2 pool; standalone
+`G4Storage` requires a positive `block_size_bytes` for OBJ. Its byte-based
+`store()` accepts only payloads of that size. Old framed objects use different
+names and are not read or migrated automatically.
+
+With the installed NIXL API, `query()` checks object presence and reports
+`size_bytes=None`; it does not discover the length from S3 HEAD. KVCR uses the
+size in the object name and checks the final byte through NIXL to reject short
+GETs. If a backend does report size metadata, KVCR rejects a mismatch before
+transferring the payload. Publishers must use the correct object name and keep
+the body immutable while readers use it; raw payloads have no embedded identity
+header.
+
+`G4Storage` also takes `max_query_keys` (default 64, at least 1), `max_read_batch` (default 64, at least 1), `max_inflight_reads` (default 1, at least 1), and `poll_interval_seconds` (default 0.001). POSIX direct I/O is `G4FileOptions.use_direct_io`. `max_inflight_reads` controls overlapping POSIX transfers in `load_into()`; standalone `load()` processes scratch batches sequentially. `query` checks keys in batches of `max_query_keys` and does not read the KV payload. Pass a non-empty `agent_name`, or pass an existing NIXL `agent`. The selected plugin must be available on that agent.
+
+Standalone reads use `operation_timeout_seconds` (default 1 second) for transfer
+polling. Runner reads use `KVCRConfig.operation_timeout_ms`. Native metadata
+queries may take longer; on the runner they execute on the storage worker.
+Call `G4Storage.close()` when finished. If native work or registration cleanup
+is still pending, close raises and retains the buffers; retry close after the
+backend completes. Publish blocks atomically and keep each block hash
+immutable while readers use it. Object reads verify that the final payload
+byte exists because a successful S3 range request can return fewer bytes than
+requested.
+
 ### Development loop
 
 Run a focused test while iterating, then the complete standalone validation before finishing. If an adapter or router contract changed, run the optional integration validation separately.

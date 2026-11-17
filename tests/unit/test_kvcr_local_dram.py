@@ -1100,7 +1100,7 @@ def test_source_completions_refresh_lru_before_resuming_capacity_waiters(
     assert retiring_source and recent_source
     # A pending spill holds the retirement and queues a two-slot deposit.
     local.acquire_sources((retiring,))
-    local._capacity_eviction_key = retiring
+    local._capacity_evictions.add(retiring)
     blocks = {incoming: [_mem_descriptor(0), _mem_descriptor(1)]}
     deposit = kvcr.deposit(blocks)
     assert list(kvcr.poll_completed()) == []

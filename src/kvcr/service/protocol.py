@@ -14,12 +14,21 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import gcd
+from pathlib import Path
 from typing import Annotated, Literal
 
 import msgspec
 
 from ..backends.local_disk import _normalize_g3_backend_options
-from ..config import G3Options, LocalDramOptions, _validate_pool_layouts
+from ..backends.unmanaged_storage import _normalize_g4_file_backend_options
+from ..config import (
+    G3Options,
+    G4FileOptions,
+    G4ObjectOptions,
+    G4Options,
+    LocalDramOptions,
+    _validate_pool_layouts,
+)
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -58,6 +67,72 @@ class _G3Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             raise ValueError("G3 file paths must be unique")
 
 
+class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Serializable G4 configuration shared with a replacement Guard."""
+
+    file_root: str | None = None
+    file_backend: str = "POSIX"
+    file_backend_options: dict[str, str] = msgspec.field(default_factory=dict)
+    file_prefix: str = ""
+    file_use_direct_io: bool = False
+    obj: G4ObjectOptions | None = None
+    max_query_keys: int = 64
+    max_cached_keys: int = 4096
+    max_pending_queries: int = 16
+    max_pending_fills: int = 16
+    max_inflight_writes: int = 16
+    poll_interval_seconds: float = 0.001
+
+    def __post_init__(self) -> None:
+        if self.file_use_direct_io and self.file_root is None:
+            raise ValueError("use_direct_io requires a POSIX file backend")
+        self.options()
+        if self.file_root is not None and not os.path.isabs(self.file_root):
+            raise ValueError("G4 file root must be absolute")
+
+    @classmethod
+    def from_options(cls, options: G4Options) -> "_G4Config":
+        file = options.file
+        return cls(
+            file_root=str(file.root.expanduser().resolve()) if file else None,
+            file_backend=file.backend if file else "POSIX",
+            file_backend_options=(
+                _normalize_g4_file_backend_options(file) if file else {}
+            ),
+            file_prefix=file.prefix if file else "",
+            file_use_direct_io=file.use_direct_io if file else False,
+            obj=options.obj,
+            max_query_keys=options.max_query_keys,
+            max_cached_keys=options.max_cached_keys,
+            max_pending_queries=options.max_pending_queries,
+            max_pending_fills=options.max_pending_fills,
+            max_inflight_writes=options.max_inflight_writes,
+            poll_interval_seconds=options.poll_interval_seconds,
+        )
+
+    def options(self) -> G4Options:
+        return G4Options(
+            file=(
+                G4FileOptions(
+                    root=Path(self.file_root),
+                    backend=self.file_backend,
+                    backend_options=self.file_backend_options,
+                    prefix=self.file_prefix,
+                    use_direct_io=self.file_use_direct_io,
+                )
+                if self.file_root is not None
+                else None
+            ),
+            obj=self.obj,
+            max_query_keys=self.max_query_keys,
+            max_cached_keys=self.max_cached_keys,
+            max_pending_queries=self.max_pending_queries,
+            max_pending_fills=self.max_pending_fills,
+            max_inflight_writes=self.max_inflight_writes,
+            poll_interval_seconds=self.poll_interval_seconds,
+        )
+
+
 class _PoolDescriptor(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """One ordered pool region within a Guard-owned allocation."""
 
@@ -74,9 +149,12 @@ class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     pool_layouts: PoolBlockLayouts
     g3: _G3Config | None
     remote_fw_dram_backend: Annotated[str, msgspec.Meta(min_length=1)] = "UCX"
+    g4: _G4Config | None = None
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
+        if self.g4 is not None and len(self.pool_layouts) != 1:
+            raise ValueError("G4 requires one pool matching its contiguous block size")
         if self.g3 is not None:
             block_size_bytes = gcd(*(size for _, size in self.pool_layouts))
             if block_size_bytes % mmap.PAGESIZE:
@@ -314,6 +392,7 @@ class KVCRClient:
         control_bind: tuple[str, int],
         g3: G3Options | None = None,
         remote_fw_dram_backend: str = "UCX",
+        g4: G4Options | None = None,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
         g3_config = g3 and {
@@ -332,6 +411,7 @@ class KVCRClient:
                     "pool_layouts": pool_layouts,
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
+                    "g4": _G4Config.from_options(g4) if g4 else None,
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],

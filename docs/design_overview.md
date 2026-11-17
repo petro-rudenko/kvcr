@@ -255,6 +255,8 @@ Framework-owned memory is reported through the framework's existing router event
 
 KVCR-owned inventory events use the same `BlockKey` values as fetch and `submit_hint` in the normal case. KVCR deliberately reports only the affected keys, tier, and whether the residency was removed. KVCR delivers each event to `inventory_sink`; the framework or local indexer owns any buffering or batching for publication. Each event may contain multiple keys and is tier-specific because one block may be present in several tiers at once.
 
+File storage names each block `<version>/<block size>/` plus the `DIR_LAYOUT` slices of SHA-256(block key). Object storage names each block `raw-v1/<block size>/<hash digest>`. The body is the raw payload. KVCR does not read those bytes to decide identity, and these checks keep no cache.
+
 ### KV transfer hints
 
 For data shared among engines on the same node, the router can use one KVCR as the source in hints sent to the other local KVCRs. A destination may retain a local copy when replication is worthwhile. Otherwise, the router includes `no_retain` in `submit_hint`. The destination still satisfies any committed framework request; `no_retain` marks the advertised hashes so later deposits of those blocks are dropped, except when filling an existing partial copy.
@@ -327,7 +329,7 @@ class PlacementAction:
 PlacementDecision = tuple[PlacementAction, CacheTier | None]
 ```
 
-At initialization, an integration selects one built-in policy or supplies an external `KVCachePolicy` instance; otherwise the default policy is LRU, with G3 spill when G3 is configured. Policy calls must complete quickly and never block. A policy declares its configuration dependencies through `required_tiers`; KVCR rejects initialization if any declared tier is not configured. `CacheTier` identifies the relevant framework memory, KVCR-managed storage, peer memory, or object-store tier.
+At initialization, an integration selects one built-in policy or supplies an external `KVCachePolicy` instance; otherwise the default policy is LRU, with G3 spill when G3 is configured, or the same spill from local DRAM to G4 when only G4 is configured. G4 blocks are not evicted. Policy calls must complete quickly and never block. A policy declares its configuration dependencies through `required_tiers`; KVCR rejects initialization if any declared tier is not configured. `CacheTier` identifies the relevant framework memory, KVCR-managed storage, peer memory, or object-store tier.
 
 `meta` is a read-only snapshot of the block's identity, size, access history, ordering `position`, and current managed residency. `failure` describes the attempted placement, its source, the failure reason, and the number of previous failures.
 

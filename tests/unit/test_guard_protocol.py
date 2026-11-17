@@ -13,7 +13,13 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _wait_until
 
-from kvcr.config import G3Options, LocalDramOptions
+from kvcr.config import (
+    G3Options,
+    G4FileOptions,
+    G4ObjectOptions,
+    G4Options,
+    LocalDramOptions,
+)
 from kvcr.runtime.control_channels import (
     KVCRGuardProtocolError,
     KVCRServiceError,
@@ -28,6 +34,7 @@ from kvcr.service.protocol import (
     _Claim,
     _Error,
     _G3Config,
+    _G4Config,
     _Granted,
     _Heartbeat,
     _PoolDescriptor,
@@ -293,6 +300,74 @@ def test_g3_config_validates_paths_and_tier_capacity() -> None:
     )
 
 
+def test_g4_config_round_trip_and_tier_validation(tmp_path) -> None:
+    for options in (
+        G4Options(
+            file=G4FileOptions(root=tmp_path, prefix="tenant-a", use_direct_io=True),
+            max_cached_keys=8,
+            max_pending_queries=2,
+            max_pending_fills=3,
+            max_inflight_writes=4,
+            poll_interval_seconds=0.25,
+        ),
+        G4Options(
+            obj=G4ObjectOptions(
+                bucket="blocks",
+                endpoint="http://127.0.0.1:9000",
+                access_key="key",
+                secret_key="secret",
+                prefix="tenant-a",
+                backend_options={"num_threads": "4"},
+            ),
+        ),
+    ):
+        wire = _G4Config.from_options(options)
+        tier = _TierConfig([("", 4096)], None, g4=wire)
+        decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(tier), type=_TierConfig)
+        assert decoded.g4 == wire
+        restored = decoded.g4.options()
+        if options.file is not None:
+            assert restored.file is not None
+            assert dict(restored.file.backend_options) == {"use_aio": "true"}
+            assert restored.file.root == options.file.root.expanduser().resolve()
+            assert restored.file.prefix == options.file.prefix
+            assert restored.file.use_direct_io is options.file.use_direct_io
+        else:
+            assert restored == options
+        with pytest.raises(ValueError, match="one pool"):
+            _TierConfig([("full", 4096), ("other", 4096)], None, g4=wire)
+    with pytest.raises(ValueError, match="exactly one"):
+        _G4Config()
+    with pytest.raises(ValueError, match="absolute"):
+        _G4Config(file_root="relative")
+    with pytest.raises(ValueError, match="max_pending_fills"):
+        _G4Config(file_root=str(tmp_path), max_pending_fills=0)
+
+
+def test_g4_claim_normalizes_equivalent_backend_defaults(tmp_path) -> None:
+    plain = G4Options(file=G4FileOptions(root=tmp_path))
+    explicit = G4Options(
+        file=G4FileOptions(root=tmp_path, backend_options={"use_aio": "true"})
+    )
+    different = G4Options(
+        file=G4FileOptions(root=tmp_path, backend_options={"use_uring": "true"})
+    )
+    plain_wire = _G4Config.from_options(plain)
+    explicit_wire = _G4Config.from_options(explicit)
+    different_wire = _G4Config.from_options(different)
+    assert plain_wire == explicit_wire
+    assert plain_wire.file_backend_options == {"use_aio": "true"}
+    assert dict(plain.file.backend_options) == {}
+    assert dict(explicit.file.backend_options) == {"use_aio": "true"}
+    layouts = [("", 4096)]
+    assert _TierConfig(layouts, None, g4=plain_wire) == _TierConfig(
+        layouts, None, g4=explicit_wire
+    )
+    assert _TierConfig(layouts, None, g4=plain_wire) != _TierConfig(
+        layouts, None, g4=different_wire
+    )
+
+
 @pytest.mark.parametrize("options", [{}, {"use_aio": "true"}])
 def test_g3_claim_normalizes_equivalent_backend_defaults(
     monkeypatch, tmp_path, options
@@ -361,6 +436,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
             "pool_layouts": _POOL_LAYOUTS,
             "g3": None,
             "remote_fw_dram_backend": "UCX",
+            "g4": None,
         },
         "control_host": "127.0.0.1",
         "control_port": 5555,
@@ -376,6 +452,7 @@ def test_claim_and_release_round_trip_typed_messages_and_geometry(
         "pool_layouts": _POOL_LAYOUTS,
         "g3": None,
         "remote_fw_dram_backend": "UCX",
+        "g4": None,
     }
     assert grant_wire["pools"] == msgspec.to_builtins(_WIRE_POOLS)
     pool_fd = connection.handed_fds[0]

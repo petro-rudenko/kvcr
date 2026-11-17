@@ -1081,6 +1081,7 @@ class _Guard:
             KVCRBackendConfigs(
                 local_dram=dram,
                 g3=None,
+                g4=self._configured.g4.options() if self._configured.g4 else None,
                 remote_fw_dram=RemoteFWDramOptions(
                     backend=self._configured.remote_fw_dram_backend
                 ),

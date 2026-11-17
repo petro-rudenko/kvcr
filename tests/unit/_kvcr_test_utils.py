@@ -312,7 +312,17 @@ class FakeNixlAgent:
         self.released_xfers: list[int] = []
         self.notifs: dict[str, list[bytes]] = {}
         self.telemetry_handles: list[int] = []
+        self.backends: dict[str, dict[str, str]] = {}
         self.state = "PROC"
+
+    def get_plugin_list(self) -> list[str]:
+        return ["POSIX", "OBJ", "UCX", "GDS_MT"]
+
+    def create_backend(self, backend: str, params: dict[str, str]) -> None:
+        self.backends[backend] = dict(params)
+
+    def get_backend_params(self, backend: str) -> dict[str, str]:
+        return self.backends[backend]
 
     def register_memory(self, descs, mem_type="DRAM"):
         self.registrations.append((list(descs), mem_type))
@@ -589,6 +599,7 @@ def _new_kvcr(
     framework_regions: list[RegionDescriptor] | None = None,
     local_dram: LocalDramOptions | None = None,
     g3: G3Options | None = None,
+    g4=None,
     inventory_sink=None,
     capacity_needed_callback=None,
     policy=None,
@@ -631,6 +642,7 @@ def _new_kvcr(
                 ),
                 local_dram=local_dram,
                 g3=g3,
+                g4=g4,
                 remote_fw_dram=remote_options or RemoteFWDramOptions(),
             ),
         )
