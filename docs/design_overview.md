@@ -255,7 +255,24 @@ Framework-owned memory is reported through the framework's existing router event
 
 KVCR-owned inventory events use the same `BlockKey` values as fetch and `submit_hint` in the normal case. KVCR deliberately reports only the affected keys, tier, and whether the residency was removed. KVCR delivers each event to `inventory_sink`; the framework or local indexer owns any buffering or batching for publication. Each event may contain multiple keys and is tier-specific because one block may be present in several tiers at once.
 
-File storage names each block `<version>/<block size>/` plus the `DIR_LAYOUT` slices of SHA-256(block key). Object storage names each block `raw-v1/<block size>/<hash digest>`. The body is the raw payload. KVCR does not read those bytes to decide identity, and these checks keep no cache.
+`SharedBlockId` holds the record version, the framework `BlockKey`, the block
+size in bytes, and a required storage prefix. The framework derives the prefix from
+compatibility attributes such as model revision, data type, partition, and
+cache layout. Compatible workers reuse the same prefix across restarts. Named
+storage requires a non-empty prefix of letters, digits, `_` and `-` up to 255
+UTF-8 bytes.
+
+`SharedBlockId` names blocks by the lowercase hex SHA-256 digest of their keys.
+`file_path()` uses `<root>/<prefix>/<version>/<block size>/` followed by digest
+slices. The default `DIR_LAYOUT` of `2b:2b:` uses two directories of two digest
+bytes each, with the remaining bytes forming the file name. Workers sharing a
+root use the same directory layout. `object_key()` returns
+`<prefix>/<version>/<block size>/<digest>`. G4 object and DOCA_MEMOS use
+`object_key(raw=True)` to select the `raw-v1` version segment.
+
+G4 file and object bodies contain the raw payload. For block extents,
+`encode_header()` and `decode_header()` serialize and validate the identity in
+a fixed 1 KiB header ahead of the payload.
 
 ### KV transfer hints
 

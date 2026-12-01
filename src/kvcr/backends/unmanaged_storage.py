@@ -11,7 +11,7 @@ sees a partial file. The runner transfers payloads into pre-registered G2 or
 framework CPU destinations; standalone ``load`` and ``store`` still exchange
 Python bytes. Configuration is in the developer guide.
 
-Both hold the raw payload under a name that carries the optional prefix, the
+Both hold the raw payload under a name that carries the required prefix, the
 layout version, the block size and the hash digest, so neither stores a header.
 That prefix is ``SharedBlockId.prefix``. Payloads are checked on each load and
 are not cached.
@@ -25,9 +25,10 @@ import os
 import stat
 import threading
 import time
+import traceback
 import uuid
 from collections import Counter, OrderedDict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
@@ -38,13 +39,13 @@ import msgspec
 from nixl import nixl_agent, nixl_agent_config, nixlBackendError
 
 from ..config import (
-    G4FileOptions,
     G4DocaMemosOptions,
+    G4FileOptions,
     G4ObjectOptions,
     G4Options,
-    _validate_storage_prefix,
+    _string_map,
 )
-from ..identity import KV_VERSION, SharedBlockId
+from ..identity import KV_VERSION, MAX_BLOCK_KEY_BYTES, SharedBlockId, _storage_prefix
 from ..runtime.core import (
     G4_EVENTS_METRIC,
     TRANSFER_BLOCKS_METRIC,
@@ -94,18 +95,6 @@ _DEFAULT_POLL_INTERVAL_SECONDS = 0.001
 _QUIESCE_FAULTS = 2
 # Keep the agent and its buffers alive even if a caller drops an unclosed store.
 _RETAINED_READS: list[object] = []
-
-# A block is identified by its hash. The hash is 1..256 bytes.
-MAX_BLOCK_HASH_BYTES = 256
-
-# Layout version of raw (headerless) object names. The name carries the block size.
-_RAW_LAYOUT = "raw-v1"
-# File names slice SHA-256(block key). "1b:" is 256 directories (about 4e5 files
-# each at 1e8 blocks). "2b:2b:" stays near one file per leaf until billions of
-# blocks share one version and block size.
-DIR_LAYOUT = "2b:2b:"
-_BLOCK_ID_HASH_BYTES = 32
-_NAME_MAX = 255
 
 
 @dataclass(eq=False)
@@ -221,32 +210,6 @@ def _load_result(block: G4LoadedBlock | None, expired: bool) -> OpEntryResult:
     return OpEntryResult(OpEntryStatus.FAILED, reason=Reason.TRANSFER_FAILED.value)
 
 
-def _parse_dir_layout(layout: str) -> tuple[int, ...]:
-    """``2b:2b:`` is two directories of two hash bytes, then the rest as the name."""
-    if type(layout) is not str or not layout.endswith(":"):
-        raise ValueError("directory layout must look like '2b:2b:'")
-    widths: list[int] = []
-    for part in layout[:-1].split(":"):
-        if (
-            len(part) < 2
-            or part[-1] != "b"
-            or not part[:-1].isdigit()
-            or part[0] == "0"
-        ):
-            raise ValueError(f"bad directory layout segment {part!r}")
-        width = int(part[:-1])
-        # Hex doubles the width. 128 bytes is 256 hex chars, past NAME_MAX.
-        if width > _NAME_MAX // 2:
-            raise ValueError("directory layout segment is too wide for a file name")
-        widths.append(width)
-    if not widths or sum(widths) >= _BLOCK_ID_HASH_BYTES:
-        raise ValueError("directory layout leaves no file name")
-    return tuple(widths)
-
-
-_DIR_WIDTHS = _parse_dir_layout(DIR_LAYOUT)
-
-
 def _raw_block_size(what: str, block_size_bytes: int | None) -> int:
     """Return the block size for raw storage.
 
@@ -277,30 +240,16 @@ class _FileLocator:
     # A short read fails the POSIX transfer, and the query reports the file size.
     tail_probe = False
 
-    def __init__(
-        self, root: Path, block_size_bytes: int | None, prefix: str = ""
-    ) -> None:
+    def __init__(self, root: Path, block_size_bytes: int | None, prefix: str) -> None:
         self.block_size_bytes = _raw_block_size("file storage", block_size_bytes)
-        self._prefix = _validate_storage_prefix(prefix)
+        self._prefix = _storage_prefix(prefix)
         self._mount = root
-        self._widths = _DIR_WIDTHS
 
     def block_id(self, key: BlockKey) -> SharedBlockId:
         return _shared_block_id(self._prefix, key, self.block_size_bytes)
 
     def location(self, key: BlockKey) -> str:
-        block_id = self.block_id(key)
-        digest = hashlib.sha256(block_id.block_key).digest()
-        path = self._mount
-        if block_id.prefix:
-            path /= block_id.prefix
-        path /= str(block_id.version)
-        path /= str(block_id.block_size_bytes)
-        offset = 0
-        for width in self._widths:
-            path /= digest[offset : offset + width].hex()
-            offset += width
-        return os.fspath(path / digest[offset:].hex())
+        return os.fspath(self.block_id(key).file_path(self._mount))
 
     def read_meta(self, key: BlockKey) -> str:
         # shortcut: path-mode registration, fd-mode when G4 shares the G3 files.
@@ -336,24 +285,13 @@ class _ObjectLocator:
 
     def __init__(self, prefix: str, block_size_bytes: int | None) -> None:
         self.block_size_bytes = _raw_block_size("OBJ", block_size_bytes)
-        self._prefix = _validate_storage_prefix(prefix)
+        self._prefix = _storage_prefix(prefix)
 
     def block_id(self, key: BlockKey) -> SharedBlockId:
         return _shared_block_id(self._prefix, key, self.block_size_bytes)
 
     def location(self, key: BlockKey) -> str:
-        block_id = self.block_id(key)
-        digest = hashlib.sha256(block_id.block_key).hexdigest()
-        head = "/".join(
-            part
-            for part in (
-                block_id.prefix,
-                _RAW_LAYOUT,
-                str(block_id.block_size_bytes),
-            )
-            if part
-        )
-        return f"{head}/{digest}"
+        return self.block_id(key).object_key(raw=True)
 
     def read_meta(self, key: BlockKey) -> str:
         return self.location(key)
@@ -383,23 +321,13 @@ class _MemosLocator:
 
     def __init__(self, prefix: str, block_size_bytes: int | None) -> None:
         self.block_size_bytes = _raw_block_size("DOCA_MEMOS", block_size_bytes)
-        self._prefix = _validate_storage_prefix(prefix)
+        self._prefix = _storage_prefix(prefix)
 
     def block_id(self, key: BlockKey) -> SharedBlockId:
         return _shared_block_id(self._prefix, key, self.block_size_bytes)
 
     def location(self, key: BlockKey) -> str:
-        block_id = self.block_id(key)
-        name = "/".join(
-            part
-            for part in (
-                block_id.prefix,
-                _RAW_LAYOUT,
-                str(block_id.block_size_bytes),
-                hashlib.sha256(block_id.block_key).hexdigest(),
-            )
-            if part
-        )
+        name = self.block_id(key).object_key(raw=True)
         return hashlib.sha256(name.encode()).digest()[:16].hex()
 
     def read_meta(self, key: BlockKey) -> str:
@@ -507,15 +435,10 @@ class G4Storage:
         if type(max_inflight_reads) is not int or max_inflight_reads < 1:
             raise ValueError("max_inflight_reads must be a positive integer")
         use_direct_io = False if file is None else file.use_direct_io
-        if use_direct_io:
-            if file is None or file.backend != "POSIX":
-                raise ValueError("use_direct_io requires the POSIX file backend")
-            if not getattr(os, "O_DIRECT", 0):
-                raise ValueError("use_direct_io requires O_DIRECT support")
-            if block_size_bytes is None or block_size_bytes % os.sysconf(
-                "SC_PAGE_SIZE"
-            ):
-                raise ValueError("use_direct_io block size must be page aligned")
+        if use_direct_io and (
+            block_size_bytes is None or block_size_bytes % os.sysconf("SC_PAGE_SIZE")
+        ):
+            raise ValueError("use_direct_io block size must be page aligned")
         if not 0 < operation_timeout_seconds < float("inf"):
             raise ValueError("operation_timeout_seconds must be positive and finite")
         if (
@@ -583,12 +506,16 @@ class G4Storage:
             raise ValueError("block hash must be 1..256 bytes")
         return self._locator.location(key)
 
-    def query(self, keys: Sequence[BlockKey]) -> list[G4QueryResult]:
+    def query(
+        self, keys: Sequence[BlockKey], *, deadline: float | None = None
+    ) -> list[G4QueryResult]:
         """Report each key as available, missing, or check failed. No payload."""
         if self._closed:
             raise RuntimeError("G4 storage is closed")
-        self._retry_cleanup()
         _require_keys(keys)
+        if deadline is not None and time.monotonic() >= deadline:
+            return [_failed(key, "deadline") for key in keys]
+        self._retry_cleanup()
         indexed: list[G4QueryResult | None] = [None] * len(keys)
         pending: list[tuple[int, BlockKey]] = []
         for index, key in enumerate(keys):
@@ -609,9 +536,13 @@ class G4Storage:
             pending = []
         for start in range(0, len(pending), self._max_query_keys):
             chunk = pending[start : start + self._max_query_keys]
-            found = self._query_chunk(
-                [key for _index, key in chunk], time.monotonic() + self._timeout
-            )
+            chunk_keys = [key for _index, key in chunk]
+            if deadline is not None and time.monotonic() >= deadline:
+                found = [_failed(key, "deadline") for key in chunk_keys]
+            else:
+                found = self._query_chunk(
+                    chunk_keys, self._operation_deadline(deadline)
+                )
             for (index, _key), result in zip(chunk, found, strict=True):
                 indexed[index] = result
         if any(result is None for result in indexed):
@@ -717,8 +648,8 @@ class G4Storage:
         not skip the ones after it. ``deadline`` is a ``time.monotonic`` instant
         that may only shorten the configured operation timeout.
         """
-        queried = self.query(keys)
         deadline = self._operation_deadline(deadline)
+        queried = self.query(keys, deadline=deadline)
         size = self._locator.block_size_bytes
         blocks: list[G4LoadedBlock | None] = [None] * len(queried)
         pending: list[int] = []
@@ -763,7 +694,8 @@ class G4Storage:
         deadline = self._operation_deadline(deadline)
         checked = iter(
             self.query(
-                tuple(key for key, _address, _length in slots if key not in known_keys)
+                tuple(key for key, _address, _length in slots if key not in known_keys),
+                deadline=deadline,
             )
         )
         queried = [
@@ -841,7 +773,7 @@ class G4Storage:
                 G4LoadedBlock(key, G4LoadStatus.LOADED)
                 if tails is not None
                 and tails[position] == ctypes.string_at(address + size - 1, 1)
-                else self._failed_read(key)
+                else self._failed_read(key, deadline)
                 for position, (key, address) in enumerate(group)
             ]
         except TimeoutError:
@@ -864,8 +796,13 @@ class G4Storage:
         group is read again as groups of one, so one missing block does not
         fail the others.
         """
+        if time.monotonic() >= deadline:
+            return [
+                G4LoadedBlock(key, G4LoadStatus.FAILED, reason="deadline")
+                for key, _address in group
+            ]
         if len(group) == 1:
-            return [self._failed_read(group[0][0])]
+            return [self._failed_read(group[0][0], deadline)]
         return [
             block
             for item in group
@@ -892,8 +829,10 @@ class G4Storage:
             else None
         )
 
-    def _failed_read(self, key: BlockKey) -> G4LoadedBlock:
-        again = self.query((key,))[0]
+    def _failed_read(self, key: BlockKey, deadline: float) -> G4LoadedBlock:
+        again = self.query((key,), deadline=deadline)[0]
+        if time.monotonic() >= deadline:
+            return G4LoadedBlock(key, G4LoadStatus.FAILED, reason="deadline")
         if again.status is G4Availability.MISSING:
             return G4LoadedBlock(key, G4LoadStatus.MISSING, reason="removed")
         logger.warning("G4 read into local DRAM failed and the block is still present")
@@ -1567,6 +1506,8 @@ class G4Storage:
         # backend's own timeout, and the calls double at each level.
         if not keys:
             return []
+        if time.monotonic() >= deadline:
+            return [_failed(key, "timeout") for key in keys]
         try:
             infos = self._agent.query_memory(
                 [(0, 0, 0, self._locator.location(key)) for key in keys],
@@ -1628,7 +1569,7 @@ class G4Storage:
         raw = cast(object, key)
         if type(raw) is not bytes:
             raise TypeError("block key must be bytes")
-        if not 1 <= len(raw) <= MAX_BLOCK_HASH_BYTES:
+        if not 1 <= len(raw) <= MAX_BLOCK_KEY_BYTES:
             return "malformed_key"
         return None
 
@@ -1656,6 +1597,8 @@ def _finish_load(blocks: list[G4LoadedBlock]) -> G4Load:
 
 
 def _status_from_query(result: G4QueryResult) -> tuple[G4LoadStatus, str]:
+    if result.reason == "timeout":
+        return G4LoadStatus.FAILED, "deadline"
     if result.status is G4Availability.MISSING:
         return G4LoadStatus.MISSING, result.reason or "not_found"
     mapped = {
@@ -1685,18 +1628,8 @@ def _require_keys(keys: Sequence[BlockKey]) -> None:
         raise TypeError("keys must be a sequence of block keys")
 
 
-def _string_map(options: Mapping[str, str]) -> dict[str, str]:
-    if not isinstance(options, Mapping) or any(
-        type(key) is not str or type(value) is not str for key, value in options.items()
-    ):
-        raise TypeError("backend options must map strings to strings")
-    return dict(options)
-
-
 def _normalize_g4_file_backend_options(options: G4FileOptions) -> dict[str, str]:
     """Return the POSIX options a worker and a Guard claim both compare."""
-    if type(options.backend) is not str or not options.backend:
-        raise ValueError("G4 file backend must be non-empty")
     params = _string_map(options.backend_options)
     if options.backend == "POSIX" and not any(
         name in params for name in ("use_uring", "use_aio", "use_posix_aio")
@@ -1782,27 +1715,59 @@ def _open_backend(agent: Any, backend: str, params: dict[str, str]) -> None:
     agent.create_backend(backend, params)
 
 
-def _probe_posix_file_root(root: Path, name: str, params: dict[str, str]) -> None:
-    """Create and delete one file so an unwritable root fails startup.
+def _clear_exception_frames(error: BaseException) -> None:
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        traceback.clear_frames(current.__traceback__)
+        for chained in (current.__cause__, current.__context__):
+            if chained is not None:
+                pending.append(chained)
+        pending.extend(getattr(current, "exceptions", ()))
 
-    The client is a new agent named ``{nixl_agent_name}-g4``. It does not query
-    or load blocks, and it is not the worker DRAM agent. Device id 0 belongs to
-    this probe file; the lane agents already use 0 for their ``ro:`` mount.
-    ``rw,create:`` is NIXL path mode for ``open(O_CREAT)``. Deregister only
-    closes the descriptor, so the probe file is removed here.
+
+def _probe_backend(
+    backend: str,
+    name: str,
+    params: dict[str, str],
+    *,
+    root: Path | None = None,
+    prefix: str = "",
+    use_direct_io: bool = False,
+) -> None:
+    """Probe access through a separate agent inside the startup timeout.
+
+    POSIX creates and removes a file. Object backends only query: NIXL has
+    no delete operation, and deregistration does not remove stored objects.
     """
-    backend = "POSIX"
+    if backend == "POSIX" and root is None:
+        raise RuntimeError("POSIX G4 probe requires a file root")
     agent = nixl_agent(name, nixl_agent_config(backends=[]))
     _open_backend(agent, backend, params)
-    probe = root / f"{name}_test"
-    created = agent.register_memory(
-        [(0, 0, 0, f"rw,create:{probe}")],
-        "FILE",
-        backends=[backend],
-    )
-    if created is None:
-        raise RuntimeError("failed to create G4 probe file")
+    if root is None:
+        probe_key = f"{_storage_prefix(prefix)}/{name}_test_{uuid.uuid4().hex}"
+        if backend == "DOCA_MEMOS":
+            probe_key = hashlib.sha256(probe_key.encode()).digest()[:16].hex()
+        # Missing keys return None; connection and access errors raise.
+        result = agent.query_memory([(0, 0, 0, probe_key)], backend, "OBJ")
+        if len(result) != 1:
+            raise RuntimeError(f"invalid G4 {backend} probe response")
+        return
+    probe = root / f"{name}_{threading.get_ident()}_test"
+    existing = agent.query_memory([(0, 0, 0, str(probe))], backend, "FILE")
+    if existing[0] is not None or os.path.lexists(probe):
+        raise RuntimeError(f"G4 probe file {probe} already exists")
+    mode = "rw,create,direct" if use_direct_io else "rw,create"
     try:
+        created = agent.register_memory(
+            [(0, 0, 0, f"{mode}:{probe}")], "FILE", backends=[backend]
+        )
+        if created is None:
+            raise RuntimeError("failed to create G4 probe file")
         if agent.deregister_memory(created, backends=[backend]) is False:
             raise RuntimeError("G4 probe registration did not close")
     finally:
@@ -1856,24 +1821,6 @@ class _G4:
         self._max_inflight_writes = options.max_inflight_writes
         self._poll_interval_seconds = options.poll_interval_seconds
 
-        def storage(lane: str) -> G4Storage:
-            return G4Storage(
-                agent_name=f"{kvcr.nixl_agent_name}-g4-{lane}",
-                file=options.file,
-                obj=options.obj,
-                memos=options.memos,
-                max_query_keys=options.max_query_keys,
-                max_read_batch=options.max_read_batch,
-                max_inflight_reads=options.max_inflight_reads,
-                operation_timeout_seconds=kvcr.config.operation_timeout_ms / 1000,
-                max_record_bytes=self._block_size_bytes,
-                block_size_bytes=self._block_size_bytes,
-                poll_interval_seconds=self._poll_interval_seconds,
-            )
-
-        self._store = storage("read")
-        self._write_store = storage("write")
-        self._query_store = storage("check")
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="kvcr-g4-read"
         )
@@ -1912,6 +1859,30 @@ class _G4:
         self._close_future: Future | None = None
         self._lane_closes: dict[ThreadPoolExecutor, Future] = {}
         self._closed = False
+
+    def _initialize_storage(self) -> None:
+        """Create native clients only inside the bounded progress startup wait."""
+        options = self._options
+        kvcr = self._kvcr
+
+        def storage(lane: str) -> G4Storage:
+            return G4Storage(
+                agent_name=f"{kvcr.nixl_agent_name}-g4-{lane}",
+                file=options.file,
+                obj=options.obj,
+                memos=options.memos,
+                max_query_keys=options.max_query_keys,
+                max_read_batch=options.max_read_batch,
+                max_inflight_reads=options.max_inflight_reads,
+                operation_timeout_seconds=kvcr.config.operation_timeout_ms / 1000,
+                max_record_bytes=self._block_size_bytes,
+                block_size_bytes=self._block_size_bytes,
+                poll_interval_seconds=self._poll_interval_seconds,
+            )
+
+        self._store = storage("read")
+        self._write_store = storage("write")
+        self._query_store = storage("check")
         self._attach_pool()
 
     def _attach_pool(self) -> None:
@@ -1926,6 +1897,17 @@ class _G4:
             store.attach_pinned(address, length, (0,))
 
     def initialize_progress(self, progress: _KVCRProgress) -> None:
+        try:
+            self._open_progress(progress)
+        except BaseException as error:
+            # The startup exception can outlive partially opened native agents.
+            # Close handles assigned to lanes normally, and discard references
+            # to any agent whose construction did not complete.
+            _clear_exception_frames(error)
+            raise
+
+    def _open_progress(self, progress: _KVCRProgress) -> None:
+        self._initialize_storage()
         for region in self._kvcr._memory_regions[0].values():
             if region.mem_type == "DRAM":
                 extent = region.size + (region.count - 1) * (
@@ -1937,16 +1919,18 @@ class _G4:
         )
         # The create blocks in NIXL. Running it here puts it on the progress
         # thread, inside the caller's startup_timeout_seconds wait.
-        file_options = self._options.file
-        mount = self._write_store._mount
-        if file_options is not None and file_options.backend == "POSIX":
-            if mount is None:
-                raise RuntimeError("POSIX G4 probe requires a file root")
-            _probe_posix_file_root(
-                mount,
-                f"{self._kvcr.nixl_agent_name}-g4",
-                self._write_store._backend_params,
-            )
+        options = self._options.file or self._options.obj or self._options.memos
+        assert options is not None
+        if self._options.file is not None and options.backend != "POSIX":
+            return
+        _probe_backend(
+            self._write_store._backend,
+            f"{self._kvcr.nixl_agent_name}-g4",
+            self._write_store._backend_params,
+            root=self._write_store._mount,
+            prefix=options.prefix,
+            use_direct_io=self._write_store._use_direct_io,
+        )
 
     def close_progress(self) -> None:
         """The G4 agent outlives progress. close() releases it after transfers stop."""
@@ -2661,7 +2645,10 @@ class _G4:
         self._kvcr._release_local_dram_sources(op_id)
 
     @staticmethod
-    def _close_lane(store: G4Storage) -> None:
+    def _close_lane(store: G4Storage | None) -> None:
+        # Startup may fail before this lane is constructed.
+        if store is None:
+            return
         store._retry_cleanup()
         if store._pending_cleanup or not store.detach_pinned():
             raise RuntimeError("G4 transfers or registrations are still active")
@@ -2699,9 +2686,9 @@ class _G4:
         self._reap_fills()
         self._finish_deliveries()
         lanes = (
-            (self._executor, self._store),
-            (self._write_executor, self._write_store),
-            (self._query_executor, self._query_store),
+            (self._executor, getattr(self, "_store", None)),
+            (self._write_executor, getattr(self, "_write_store", None)),
+            (self._query_executor, getattr(self, "_query_store", None)),
         )
         # Each close executes on its owning worker after that lane's queued work.
         for executor, store in lanes:

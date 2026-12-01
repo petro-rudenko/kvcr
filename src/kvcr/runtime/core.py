@@ -263,8 +263,12 @@ class _KVCRCore:
         # Common KVCR state tables.
         if g3_config is not None and local_dram_config is None:
             raise ValueError("G3 requires configured local DRAM")
-        if g4_config is not None and local_dram_config is None:
-            raise ValueError("G4 requires configured local DRAM")
+        if (
+            g4_config is not None
+            and g4_config.file is None
+            and local_dram_config is None
+        ):
+            raise ValueError("G4 object and DOCA_MEMOS storage require local DRAM")
         # Serialize caller metadata transactions with progress-side source claims.
         self._state_lock = threading.RLock()
         self._block_record_map: dict[BlockKey, _BlockRecord] = {}
@@ -384,29 +388,24 @@ class _KVCRCore:
                 self._g4.initialize_progress(progress)
 
         def close_progress() -> None:
-            error_message = ""
-            if self._g3 is not None:
+            errors: list[str] = []
+            first_error: Exception | None = None
+            for name, backend in (
+                ("G4", self._g4),
+                ("G3", self._g3),
+                ("remote FW DRAM", self._remote_fw_dram),
+            ):
+                if backend is None:
+                    continue
                 try:
-                    self._g3.close_progress()
-                except Exception as e:
-                    logger.exception("Failed to close G3 progress", exc_info=e)
-                    error_message += f"Failed to close G3 progress: {e} \n"
-
-            if self._g4 is not None:
-                try:
-                    self._g4.close_progress()
-                except Exception as e:
-                    logger.exception("Failed to close G4 progress", exc_info=e)
-                    error_message += f"Failed to close G4 progress: {e} \n"
-
-            try:
-                self._remote_fw_dram.close_progress()
-            except Exception as e:
-                logger.exception("Failed to close remote FW DRAM progress", exc_info=e)
-                error_message += f"Failed to close remote FW DRAM progress: {e} \n"
-
-            if error_message:
-                raise RuntimeError(error_message)
+                    backend.close_progress()
+                except Exception as error:
+                    logger.exception("Failed to close %s progress", name)
+                    errors.append(f"Failed to close {name} progress: {error}")
+                    if first_error is None:
+                        first_error = error
+            if first_error is not None:
+                raise RuntimeError("\n".join(errors)) from first_error
 
         wait_for_input = (
             _wait_for_wake
@@ -782,7 +781,7 @@ class _KVCRCore:
                 if g4_blocks:
                     self._validate_expected_layout([self.pool_layouts[0][0]])
                     direct = self._g4.start_deliver(op_handle, g4_blocks, deadline)
-                    if direct is False:
+                    if direct is False or (direct is None and local_dram is None):
                         self._complete(
                             op_handle, dict.fromkeys(g4_blocks, _FAILED_RESULT)
                         )
@@ -1075,7 +1074,9 @@ class _KVCRCore:
         except BaseException as error:  # noqa: BLE001 - re-raised below
             progress_error = error
 
-        if self._g4 is not None:
+        if self._g4 is not None and self._progress.is_quiescent():
+            # Startup may still be constructing G4 clients on the progress
+            # thread. Retain them until that thread stops before closing lanes.
             try:
                 self._g4.close()
             except BaseException as error:

@@ -23,8 +23,8 @@ from ..backends.local_disk import _normalize_g3_backend_options
 from ..backends.unmanaged_storage import _normalize_g4_file_backend_options
 from ..config import (
     G3Options,
-    G4FileOptions,
     G4DocaMemosOptions,
+    G4FileOptions,
     G4ObjectOptions,
     G4Options,
     LocalDramOptions,
@@ -79,10 +79,18 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     obj: G4ObjectOptions | None = None
     memos: G4DocaMemosOptions | None = None
     max_query_keys: int = 64
+    max_read_batch: int = 64
+    max_inflight_reads: int = 4
     max_cached_keys: int = 4096
+    max_persisted_keys: int = 65536
     max_pending_queries: int = 16
+    max_pending_query_keys: int = 65536
     max_pending_fills: int = 16
+    max_pending_read_bytes: int = 64 * 1024**3
     max_inflight_writes: int = 16
+    spill_ahead_blocks: int = 16
+    direct_delivery: bool = True
+    trust_own_writes: bool = False
     poll_interval_seconds: float = 0.001
 
     def __post_init__(self) -> None:
@@ -106,10 +114,18 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             obj=options.obj,
             memos=options.memos,
             max_query_keys=options.max_query_keys,
+            max_read_batch=options.max_read_batch,
+            max_inflight_reads=options.max_inflight_reads,
             max_cached_keys=options.max_cached_keys,
+            max_persisted_keys=options.max_persisted_keys,
             max_pending_queries=options.max_pending_queries,
+            max_pending_query_keys=options.max_pending_query_keys,
             max_pending_fills=options.max_pending_fills,
+            max_pending_read_bytes=options.max_pending_read_bytes,
             max_inflight_writes=options.max_inflight_writes,
+            spill_ahead_blocks=options.spill_ahead_blocks,
+            direct_delivery=options.direct_delivery,
+            trust_own_writes=options.trust_own_writes,
             poll_interval_seconds=options.poll_interval_seconds,
         )
 
@@ -129,10 +145,18 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             obj=self.obj,
             memos=self.memos,
             max_query_keys=self.max_query_keys,
+            max_read_batch=self.max_read_batch,
+            max_inflight_reads=self.max_inflight_reads,
             max_cached_keys=self.max_cached_keys,
+            max_persisted_keys=self.max_persisted_keys,
             max_pending_queries=self.max_pending_queries,
+            max_pending_query_keys=self.max_pending_query_keys,
             max_pending_fills=self.max_pending_fills,
+            max_pending_read_bytes=self.max_pending_read_bytes,
             max_inflight_writes=self.max_inflight_writes,
+            spill_ahead_blocks=self.spill_ahead_blocks,
+            direct_delivery=self.direct_delivery,
+            trust_own_writes=self.trust_own_writes,
             poll_interval_seconds=self.poll_interval_seconds,
         )
 

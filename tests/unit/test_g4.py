@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 import uuid
+import weakref
 from collections import Counter, deque
 from contextlib import ExitStack
 from pathlib import Path
@@ -17,12 +18,14 @@ from types import SimpleNamespace
 import msgspec
 import pytest
 from _kvcr_test_utils import (
+    FakeBytesControl,
     FakeNixlAgent,
     FakePrimaryPinning,
     _buffer_region,
     _mem_descriptor,
     _new_kvcr,
     _poll_until,
+    _use_nixl_agent,
     _wait_until,
 )
 from nixl import nixl_agent, nixl_agent_config, nixlBackendError
@@ -42,8 +45,8 @@ from kvcr.backends.unmanaged_storage import (
     G4Storage,
 )
 from kvcr.config import (
-    G4FileOptions,
     G4DocaMemosOptions,
+    G4FileOptions,
     G4ObjectOptions,
     G4Options,
     KVCRBackendConfigs,
@@ -52,11 +55,14 @@ from kvcr.config import (
 )
 from kvcr.identity import KV_VERSION, SharedBlockId
 from kvcr.policy import G4FIFOPolicy, G4LRUPolicy
+from kvcr.runtime import progress as progress_module
+from kvcr.runtime.core import _KVCRCore
 from kvcr.types import (
     BlockKey,
     BlockMeta,
     CacheTier,
     InventoryEvent,
+    KVCRStartupError,
     MemoryRef,
     PlacementAction,
     QueryStatus,
@@ -234,18 +240,19 @@ class _FakeAgent:
 def _file_store(root: Path, agent: _FakeAgent, **kwargs: object) -> G4Storage:
     return G4Storage(
         block_size_bytes=kwargs.pop("block_size_bytes", 8),  # type: ignore[arg-type]
-        file=G4FileOptions(root=root),
+        file=G4FileOptions(prefix="kvcr", root=root),
         agent=agent,
         **kwargs,  # type: ignore[arg-type]
     )
 
 
 def test_file_locator_names_the_block(tmp_path: Path) -> None:
-    locator = g4_module._FileLocator(tmp_path, 16)
+    locator = g4_module._FileLocator(tmp_path, 16, "kvcr")
     key = BlockKey(b"block-hash")
     digest = hashlib.sha256(key).digest()
     assert Path(locator.location(key)) == (
         tmp_path
+        / "kvcr"
         / str(KV_VERSION)
         / "16"
         / digest[:2].hex()
@@ -273,10 +280,10 @@ def test_prefix_becomes_the_shared_block_id_prefix(tmp_path: Path) -> None:
         / digest[2:4].hex()
         / digest[4:].hex()
     )
-    assert object_locator.location(key) == (f"{prefix}/raw-v1/16/{digest.hex()}")
+    assert object_locator.location(key) == expected.object_key(raw=True)
 
 
-@pytest.mark.parametrize("prefix", ["ten/ant", "tenant a", ".."])
+@pytest.mark.parametrize("prefix", ["", "ten/ant", "tenant a", ".."])
 def test_storage_prefix_must_match_shared_block_id(prefix: str, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="prefix"):
         G4FileOptions(root=tmp_path, prefix=prefix)
@@ -288,15 +295,22 @@ def test_storage_prefix_must_match_shared_block_id(prefix: str, tmp_path: Path) 
             secret_key="secret",
             prefix=prefix,
         )
+    with pytest.raises(ValueError, match="prefix"):
+        G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix=prefix)
 
 
-@pytest.mark.parametrize(
-    "layout",
-    ["", "2b:2b", "2b::", "0b:", "2:", "2b", "128b:", "32b:", "2b:" * 32],
-)
-def test_bad_dir_layout_is_refused(layout: str) -> None:
-    with pytest.raises(ValueError):
-        g4_module._parse_dir_layout(layout)
+def test_g4_storage_options_require_a_prefix(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match="prefix"):
+        G4FileOptions(root=tmp_path)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="prefix"):
+        G4ObjectOptions(  # type: ignore[call-arg]
+            bucket="blocks",
+            endpoint="http://127.0.0.1:9000",
+            access_key="key",
+            secret_key="secret",
+        )
+    with pytest.raises(TypeError, match="prefix"):
+        G4DocaMemosOptions(device_name="/dev/nvme0n1")  # type: ignore[call-arg]
 
 
 def _object_store(agent: _FakeAgent, **kwargs: object) -> G4Storage:
@@ -338,6 +352,7 @@ def _runner(
     agent.state = "DONE"
     options = g4 or G4Options(
         obj=G4ObjectOptions(
+            prefix="kvcr",
             bucket="blocks",
             endpoint="http://unused",
             access_key="key",
@@ -442,6 +457,7 @@ def _spill_runner(
         framework_regions=[_buffer_region(primary, 8)],
         g4=G4Options(
             obj=G4ObjectOptions(
+                prefix="kvcr",
                 bucket="blocks",
                 endpoint="http://unused",
                 access_key="key",
@@ -671,6 +687,7 @@ def test_concurrent_spills_post_both_writes_before_either_finishes(monkeypatch) 
         framework_regions=[_buffer_region(primary, 8)],
         g4=G4Options(
             obj=G4ObjectOptions(
+                prefix="kvcr",
                 bucket="blocks",
                 endpoint="http://unused",
                 access_key="key",
@@ -714,6 +731,7 @@ def test_foreground_query_runs_during_a_held_spill(monkeypatch) -> None:
         framework_regions=[_buffer_region(primary, 8)],
         g4=G4Options(
             obj=G4ObjectOptions(
+                prefix="kvcr",
                 bucket="blocks",
                 endpoint="http://unused",
                 access_key="key",
@@ -764,6 +782,7 @@ def test_active_write_error_keeps_the_source_slot(monkeypatch) -> None:
         framework_regions=[_buffer_region(primary, 8)],
         g4=G4Options(
             obj=G4ObjectOptions(
+                prefix="kvcr",
                 bucket="blocks",
                 endpoint="http://unused",
                 access_key="key",
@@ -935,6 +954,7 @@ def test_mixed_g2_g4_delivery_joins_when_g4_finishes_first(monkeypatch) -> None:
         framework_regions=[_buffer_region(primary, 8)],
         g4=G4Options(
             obj=G4ObjectOptions(
+                prefix="kvcr",
                 bucket="blocks",
                 endpoint="http://unused",
                 access_key="key",
@@ -972,6 +992,7 @@ def test_g4_rejects_multiple_pools(monkeypatch):
     runner, store, reader, local, destination = _runner(monkeypatch)
     options = G4Options(
         obj=G4ObjectOptions(
+            prefix="kvcr",
             bucket="blocks",
             endpoint="http://unused",
             access_key="key",
@@ -1008,6 +1029,7 @@ def test_block_removed_between_query_and_fetch_fails_cleanly(monkeypatch) -> Non
 
 def test_g4_limits_follow_options(monkeypatch, tmp_path: Path) -> None:
     obj = G4ObjectOptions(
+        prefix="kvcr",
         bucket="blocks",
         endpoint="http://unused",
         access_key="key",
@@ -1366,6 +1388,7 @@ def test_object_options_forward_acceleration_and_file_root_must_be_a_directory(
     G4Storage(
         block_size_bytes=8,
         obj=G4ObjectOptions(
+            prefix="kvcr",
             bucket="blocks",
             endpoint="http://127.0.0.1:9000",
             access_key="key",
@@ -1380,8 +1403,9 @@ def test_object_options_forward_acceleration_and_file_root_must_be_a_directory(
     assert agent.backends["OBJ"]["region"] == "us-east-1"
     with pytest.raises(ValueError, match="exactly one"):
         G4Options(
-            file=G4FileOptions(root=tmp_path),
+            file=G4FileOptions(prefix="kvcr", root=tmp_path),
             obj=G4ObjectOptions(
+                prefix="kvcr",
                 bucket="blocks",
                 endpoint="http://127.0.0.1:9000",
                 access_key="key",
@@ -1391,8 +1415,9 @@ def test_object_options_forward_acceleration_and_file_root_must_be_a_directory(
     with pytest.raises(ValueError, match="exactly one"):
         G4Storage(
             block_size_bytes=8,
-            file=G4FileOptions(root=tmp_path),
+            file=G4FileOptions(prefix="kvcr", root=tmp_path),
             obj=G4ObjectOptions(
+                prefix="kvcr",
                 bucket="blocks",
                 endpoint="http://127.0.0.1:9000",
                 access_key="key",
@@ -1433,7 +1458,9 @@ def test_file_storage_registers_the_root_in_path_mode(
     agent = _FakeAgent({}, "file")
     store = G4Storage(
         block_size_bytes=8,
-        file=G4FileOptions(root=tmp_path, backend_options=backend_options),
+        file=G4FileOptions(
+            root=tmp_path, prefix="kvcr", backend_options=backend_options
+        ),
         agent=agent,
     )
     mount = tmp_path.expanduser().resolve()
@@ -1447,6 +1474,7 @@ class _ProbeAgent:
         self.name = name
         self.config = config
         self.backends: dict[str, dict[str, str]] = {}
+        self.queries: list[tuple] = []
         self.registrations: list[tuple] = []
         self.deregistered: list[tuple] = []
         self.deregister_result = deregister_result
@@ -1460,6 +1488,10 @@ class _ProbeAgent:
 
     def get_backend_params(self, name: str) -> dict[str, str]:
         return self.backends[name]
+
+    def query_memory(self, reg_list, backend, mem_type=None):
+        self.queries.append((tuple(reg_list), backend, mem_type))
+        return [{"size": "1"} if Path(item[3]).exists() else None for item in reg_list]
 
     def register_memory(self, reg_list, mem_type=None, backends=()):
         handle = object()
@@ -1484,42 +1516,68 @@ def _patch_probe_agent(monkeypatch, *, deregister_result: object = None) -> dict
     return holder
 
 
-def _g4_file_client(tmp_path: Path) -> g4_module._G4:
-    client = object.__new__(g4_module._G4)
-    client._store = _file_store(tmp_path, _FakeAgent({}, "storage"))
-    client._write_store = _file_store(tmp_path, _FakeAgent({}, "writer"))
-    client._options = G4Options(file=G4FileOptions(root=tmp_path))
-    client._kvcr = SimpleNamespace(
+def _g4_file_client(tmp_path: Path, *, use_direct_io: bool = False) -> g4_module._G4:
+    block_size = os.sysconf("SC_PAGE_SIZE") if use_direct_io else 8
+    core = SimpleNamespace(
         _memory_regions=({}, {}),
         nixl_agent_name="worker",
+        pool_layouts=[("", block_size)],
+        config=KVCRConfig("worker", [("", block_size)]),
+        _local_dram=None,
     )
-    return client
+    options = G4FileOptions(prefix="kvcr", root=tmp_path, use_direct_io=use_direct_io)
+    return g4_module._G4(core, G4Options(file=options))
 
 
+@pytest.mark.parametrize(
+    ("use_direct_io", "mode"), [(False, "rw,create"), (True, "rw,create,direct")]
+)
 def test_g4_initialize_progress_opens_the_file_backend(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, use_direct_io: bool, mode: str
 ) -> None:
     holder = _patch_probe_agent(monkeypatch)
-    client = _g4_file_client(tmp_path)
+    client = _g4_file_client(tmp_path, use_direct_io=use_direct_io)
     progress = _FakeAgent({}, "progress")
-    client.initialize_progress(SimpleNamespace(nixl_agent=progress))
-    assert progress.backends["POSIX"] == {"use_aio": "true"}
-    probe = tmp_path.expanduser().resolve() / "worker-g4_test"
-    agent = holder["agent"]
-    handle = agent.registrations[0][3]
-    assert agent.name == "worker-g4"
-    assert agent.config == {"backends": []}
-    assert agent.backends["POSIX"] == {"use_aio": "true"}
-    assert agent.registrations == [
-        (((0, 0, 0, f"rw,create:{probe}"),), "FILE", ["POSIX"], handle)
-    ]
-    assert agent.deregistered == [(handle, ["POSIX"])]
-    assert not any(mem_type == "FILE" for mem_type, _descs in progress.registrations)
-    assert not probe.exists()
+    try:
+        client.initialize_progress(SimpleNamespace(nixl_agent=progress))
+        assert progress.backends["POSIX"] == {"use_aio": "true"}
+        probe = (
+            tmp_path.expanduser().resolve() / f"worker-g4_{threading.get_ident()}_test"
+        )
+        agent = holder["agent"]
+        handle = agent.registrations[0][3]
+        assert agent.name == "worker-g4"
+        assert agent.config == {"backends": []}
+        assert agent.backends["POSIX"] == {"use_aio": "true"}
+        assert agent.queries == [(((0, 0, 0, str(probe)),), "POSIX", "FILE")]
+        assert agent.registrations == [
+            (((0, 0, 0, f"{mode}:{probe}"),), "FILE", ["POSIX"], handle)
+        ]
+        assert agent.deregistered == [(handle, ["POSIX"])]
+        assert not any(
+            mem_type == "FILE" for mem_type, _descs in progress.registrations
+        )
+        assert not probe.exists()
+    finally:
+        client.close()
 
     progress.backends["POSIX"] = {}
-    with pytest.raises(ValueError, match="incompatible options"):
-        client.initialize_progress(SimpleNamespace(nixl_agent=progress))
+    client = _g4_file_client(tmp_path, use_direct_io=use_direct_io)
+    try:
+        with pytest.raises(ValueError, match="incompatible options"):
+            client.initialize_progress(SimpleNamespace(nixl_agent=progress))
+    finally:
+        client.close()
+
+
+def test_g4_probe_preserves_a_preexisting_file(tmp_path: Path, monkeypatch) -> None:
+    holder = _patch_probe_agent(monkeypatch)
+    probe = tmp_path / f"worker-g4_{threading.get_ident()}_test"
+    probe.write_bytes(b"existing data")
+    with pytest.raises(RuntimeError, match="already exists"):
+        g4_module._probe_backend("POSIX", "worker-g4", {}, root=tmp_path)
+    assert probe.read_bytes() == b"existing data"
+    assert holder["agent"].registrations == []
 
 
 def test_g4_probe_reports_a_registration_that_did_not_close(
@@ -1527,7 +1585,7 @@ def test_g4_probe_reports_a_registration_that_did_not_close(
 ) -> None:
     holder = _patch_probe_agent(monkeypatch, deregister_result=False)
     client = _g4_file_client(tmp_path)
-    probe = tmp_path.expanduser().resolve() / "worker-g4_test"
+    probe = tmp_path.expanduser().resolve() / f"worker-g4_{threading.get_ident()}_test"
     progress = SimpleNamespace(nixl_agent=_FakeAgent({}, "progress"))
     with pytest.raises(RuntimeError, match="G4 probe registration did not close"):
         client.initialize_progress(progress)
@@ -1545,8 +1603,8 @@ def test_g4_posix_probe_creates_and_removes_its_file(tmp_path: Path) -> None:
     root = tmp_path / "probe-root"
     root.mkdir()
     name = f"worker-g4-{uuid.uuid4().hex[:8]}"
-    g4_module._probe_posix_file_root(root, name, {"use_aio": "true"})
-    assert not (root / f"{name}_test").exists()
+    g4_module._probe_backend("POSIX", name, {"use_aio": "true"}, root=root)
+    assert not (root / f"{name}_{threading.get_ident()}_test").exists()
 
 
 def test_g4_posix_probe_fails_for_an_unwritable_root(tmp_path: Path) -> None:
@@ -1563,8 +1621,8 @@ def test_g4_posix_probe_fails_for_an_unwritable_root(tmp_path: Path) -> None:
     name = f"worker-g4-{uuid.uuid4().hex[:8]}"
     try:
         with pytest.raises(nixlBackendError):
-            g4_module._probe_posix_file_root(root, name, {"use_aio": "true"})
-        assert not (root / f"{name}_test").exists()
+            g4_module._probe_backend("POSIX", name, {"use_aio": "true"}, root=root)
+        assert not (root / f"{name}_{threading.get_ident()}_test").exists()
     finally:
         root.chmod(0o755)
 
@@ -1579,26 +1637,92 @@ def test_g4_nixl_client_fails_for_an_unreachable_root(tmp_path: Path) -> None:
         G4Storage(
             agent_name=f"worker-g4-missing-{uuid.uuid4().hex[:8]}",
             block_size_bytes=8,
-            file=G4FileOptions(root=tmp_path / "missing"),
+            file=G4FileOptions(prefix="kvcr", root=tmp_path / "missing"),
         )
 
 
 def test_g4_file_root_must_be_a_path() -> None:
     with pytest.raises(TypeError, match="must be a path"):
-        G4FileOptions(root="not-a-path")  # type: ignore[arg-type]
+        G4FileOptions(prefix="kvcr", root="not-a-path")  # type: ignore[arg-type]
+
+
+def test_g4_file_options_validate_backend(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="backend must be non-empty"):
+        G4FileOptions(prefix="kvcr", root=tmp_path, backend="")
+    with pytest.raises(TypeError, match="backend options must map strings to strings"):
+        G4FileOptions(prefix="kvcr", root=tmp_path, backend_options={"use_aio": True})
 
 
 def test_use_direct_io_is_posix_only(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="POSIX file backend"):
-        G4FileOptions(root=tmp_path, backend="GDS", use_direct_io=True)
+        G4FileOptions(prefix="kvcr", root=tmp_path, backend="GDS", use_direct_io=True)
     with pytest.raises(ValueError, match="boolean"):
-        G4FileOptions(root=tmp_path, use_direct_io=1)  # type: ignore[arg-type]
+        G4FileOptions(prefix="kvcr", root=tmp_path, use_direct_io=1)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="page aligned"):
         G4Storage(
-            file=G4FileOptions(root=tmp_path, use_direct_io=True),
+            file=G4FileOptions(prefix="kvcr", root=tmp_path, use_direct_io=True),
             block_size_bytes=8,
             agent=_FakeAgent({}, "direct"),
         )
+
+
+def test_g4_file_delivery_with_framework_dram_only(tmp_path: Path) -> None:
+    destination = ctypes.create_string_buffer(len(_PAYLOAD))
+    options = G4FileOptions(prefix="kvcr", root=tmp_path)
+    name = f"file-source-{uuid.uuid4().hex[:8]}"
+    source = G4Storage(agent_name=name, file=options, block_size_bytes=len(_PAYLOAD))
+    key = BlockKey(b"framework-delivery")
+    try:
+        assert source.store(key, _PAYLOAD)
+    finally:
+        source.close()
+
+    runner = _new_kvcr(
+        FakeNixlAgent(),
+        FakePrimaryPinning(),
+        FakeBytesControl(),
+        config=KVCRConfig("target", [("", len(_PAYLOAD))]),
+        framework_regions=[
+            RegionDescriptor(addr=ctypes.addressof(destination), size=len(_PAYLOAD))
+        ],
+        g4=G4Options(file=options),
+    )
+    try:
+        assert runner._core._local_dram is None
+        assert not (tmp_path / "target-g4_test").exists()
+        handle = runner.deliver(
+            {key: [MemoryRef(end_point_name="target", element_index=0)]}
+        )
+        completed = _poll_until(
+            runner, lambda items: any(h == handle for h, _ in items)
+        )
+        assert dict(completed)[handle][key].success
+        assert destination.raw == _PAYLOAD
+    finally:
+        runner.close()
+    assert runner._core._g4.is_quiescent()
+
+
+def test_g4_startup_failure_releases_the_unopened_agent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    agents: list[weakref.ReferenceType] = []
+
+    def create(name, config):
+        agent = nixl_agent(name, config)
+        agents.append(weakref.ref(agent))
+        return agent
+
+    monkeypatch.setattr(g4_module, "nixl_agent", create)
+    with pytest.raises(KVCRStartupError, match="NIXL_ERR_BACKEND"):
+        _new_kvcr(
+            FakeNixlAgent(),
+            FakePrimaryPinning(),
+            FakeBytesControl(),
+            g4=G4Options(file=G4FileOptions(prefix="kvcr", root=tmp_path / "missing")),
+        )
+    assert len(agents) == 1
+    assert agents[0]() is None
 
 
 def test_kvcr_opens_g4_backend_on_the_progress_agent(monkeypatch) -> None:
@@ -1825,7 +1949,7 @@ def test_posix_workers_query_and_load_shared_files(tmp_path: Path) -> None:
 
     root = tmp_path / "share"
     root.mkdir()
-    options = G4FileOptions(root=root)
+    options = G4FileOptions(prefix="kvcr", root=root)
     size = len(_PAYLOAD)
     left = G4Storage(
         agent_name=f"g4-a-{uuid.uuid4().hex[:8]}", file=options, block_size_bytes=size
@@ -1840,6 +1964,7 @@ def test_posix_workers_query_and_load_shared_files(tmp_path: Path) -> None:
     path = Path(left.location(key))
     assert path == (
         root
+        / options.prefix
         / str(KV_VERSION)
         / str(size)
         / digest[:2].hex()
@@ -1924,6 +2049,7 @@ def moto_g4_source():
         )
         client.create_bucket(Bucket="blocks")
         options = G4ObjectOptions(
+            prefix="kvcr",
             bucket="blocks",
             endpoint=endpoint,
             access_key="testing",
@@ -2011,11 +2137,12 @@ def test_file_kvcr_spill_and_cold_fetch(tmp_path: Path, block_size):
     )
     if "POSIX" not in probe.get_plugin_list():
         pytest.skip("NIXL POSIX plugin is unavailable")
-    _spill_and_cold_fetch(G4Options(file=G4FileOptions(root=tmp_path)), block_size)
+    options = G4Options(file=G4FileOptions(root=tmp_path, prefix="kvcr"))
+    _spill_and_cold_fetch(options, block_size)
     digest = hashlib.sha256(b"spill").digest()
     files = [
         path
-        for path in (tmp_path / str(KV_VERSION) / str(block_size)).rglob("*")
+        for path in (tmp_path / "kvcr" / str(KV_VERSION) / str(block_size)).rglob("*")
         if path.is_file()
     ]
     # Spilled blocks are raw payloads: no header, only the versioned name.
@@ -2405,7 +2532,7 @@ def test_read_batch_cannot_return_while_the_backend_can_write(
 def _posix_store_with_blocks(root: Path, count: int, block: int):
     store = G4Storage(
         block_size_bytes=block,
-        file=G4FileOptions(root=root),
+        file=G4FileOptions(prefix="kvcr", root=root),
         agent_name=f"batch-read-{uuid.uuid4().hex[:8]}",
     )
     slots = ctypes.create_string_buffer(block * (count + 1))
@@ -2594,7 +2721,9 @@ def test_max_read_batch_must_be_a_positive_integer(value, tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="max_read_batch"):
         _file_store(tmp_path, _FakeAgent({}, "fake"), max_read_batch=value)
     with pytest.raises(ValueError, match="max_read_batch"):
-        G4Options(file=G4FileOptions(root=tmp_path), max_read_batch=value)
+        G4Options(
+            file=G4FileOptions(root=tmp_path, prefix="kvcr"), max_read_batch=value
+        )
 
 
 def _g4_records(runner):
@@ -2686,7 +2815,7 @@ def test_concurrent_spills_of_the_same_keys_never_expose_torn_files(
     for pattern in patterns:
         store = G4Storage(
             block_size_bytes=block,
-            file=G4FileOptions(root=tmp_path),
+            file=G4FileOptions(prefix="kvcr", root=tmp_path),
             agent_name=f"spill-{uuid.uuid4().hex[:8]}",
         )
         slots = ctypes.create_string_buffer(block * count)
@@ -2972,7 +3101,7 @@ def test_direct_io_round_trip_uses_real_posix(tmp_path, use_direct_io, monkeypat
     block = os.sysconf("SC_PAGE_SIZE")
     store = G4Storage(
         agent_name=f"direct-test-{uuid.uuid4().hex[:8]}",
-        file=G4FileOptions(root=tmp_path, use_direct_io=use_direct_io),
+        file=G4FileOptions(prefix="kvcr", root=tmp_path, use_direct_io=use_direct_io),
         block_size_bytes=block,
         max_read_batch=1,
         max_inflight_reads=2,
@@ -3055,7 +3184,7 @@ def test_direct_io_round_trip_uses_real_posix(tmp_path, use_direct_io, monkeypat
 @pytest.mark.parametrize("value", [0, -1, True])
 def test_g4_new_limits_reject_invalid_values(tmp_path, name, value):
     with pytest.raises(ValueError, match=name):
-        G4Options(file=G4FileOptions(root=tmp_path), **{name: value})
+        G4Options(file=G4FileOptions(prefix="kvcr", root=tmp_path), **{name: value})
 
 
 def test_presence_checks_continue_while_a_read_is_blocked(monkeypatch):
@@ -3290,7 +3419,7 @@ def test_g4_memos_options_and_locator() -> None:
     with pytest.raises(ValueError, match="exactly one"):
         G4Options()
     with pytest.raises(ValueError, match="exactly one"):
-        G4Options(memos=memos, file=G4FileOptions(root=Path("/tmp")))
+        G4Options(memos=memos, file=G4FileOptions(prefix="kvcr", root=Path("/tmp")))
     G4Options(memos=memos)
 
     storage = G4Storage(
@@ -3300,16 +3429,209 @@ def test_g4_memos_options_and_locator() -> None:
     assert storage._backend_params == {"device_name": "/dev/nvme0n1", "num_tasks": "64"}
     key = BlockKey(b"hash")
     location = storage.location(key)
-    assert len(location) == 32 and int(location, 16) >= 0
-    assert location == storage.location(key)
+    digest = hashlib.sha256(key).hexdigest()
+    object_name = f"{memos.prefix}/raw-v1/4096/{digest}"
+    assert location == hashlib.sha256(object_name.encode()).digest()[:16].hex()
     assert location != storage.location(BlockKey(b"other"))
 
     with pytest.raises(ValueError, match="convert_key_to_128bit"):
         G4Storage(
             memos=G4DocaMemosOptions(
+                prefix="kvcr",
                 device_name="/dev/nvme0n1",
                 backend_options={"convert_key_to_128bit": "true"},
             ),
             agent=_FakeAgent({}, "fake"),
             block_size_bytes=4096,
         )
+
+
+@pytest.mark.parametrize("method", ["load", "load_into"])
+def test_expired_read_skips_metadata_and_transfers(method):
+    agent = _FakeAgent({}, "expired-read")
+    store = _object_store(agent)
+    key = _put(store, agent, b"expired", _PAYLOAD)
+    destination = ctypes.create_string_buffer(len(_PAYLOAD))
+    store.attach_pinned(ctypes.addressof(destination), len(_PAYLOAD), (0,))
+    try:
+        args = (
+            (key,) if method == "load" else ((key, ctypes.addressof(destination), 8),)
+        )
+        result = getattr(store, method)(args, deadline=time.monotonic() - 1)
+        assert result.blocks[0].reason == "deadline"
+        assert result.blocks[0].status is G4LoadStatus.FAILED
+        assert agent.queries == []
+        assert agent.xfers == []
+    finally:
+        assert store.detach_pinned()
+        store.close()
+
+
+def test_read_deadline_stops_later_metadata_chunks(monkeypatch):
+    agent = _FakeAgent({}, "expired-chunks")
+    store = _object_store(agent, max_query_keys=1)
+    keys = tuple(_put(store, agent, key, _PAYLOAD) for key in (b"first", b"second"))
+    clock = [100.0]
+    query = agent.query_memory
+
+    def slow_query(*args):
+        result = query(*args)
+        clock[0] += 2
+        return result
+
+    monkeypatch.setattr(g4_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(agent, "query_memory", slow_query)
+    result = store.load(keys, deadline=101.0)
+    assert agent.queries == [1]
+    assert agent.xfers == []
+    assert [block.reason for block in result.blocks] == ["deadline", "deadline"]
+    store.close()
+
+
+def _unstarted_g4_core(local):
+    return _KVCRCore(
+        KVCRConfig(
+            "g4-startup", [("", 8)], startup_timeout_seconds=1, nixl_listen_port=1
+        ),
+        KVCRBindings(),
+        KVCRBackendConfigs(
+            local_dram=LocalDramOptions([("", ctypes.addressof(local), 8)]),
+            g4=G4Options(
+                obj=G4ObjectOptions(
+                    prefix="kvcr",
+                    bucket="blocks",
+                    endpoint="http://unused",
+                    access_key="k",
+                    secret_key="s",
+                )
+            ),
+        ),
+    )
+
+
+def test_blocked_g4_startup_is_bounded_and_retains_resources(monkeypatch):
+    monkeypatch.setattr(g4_module, "_probe_backend", lambda *args, **kwargs: None)
+    entered, release = threading.Event(), threading.Event()
+    store = _object_store(_FakeAgent({}, "startup"))
+    owner = threading.current_thread()
+
+    def create_store(**kwargs):
+        assert threading.current_thread() is not owner
+        entered.set()
+        assert release.wait(5)
+        return store
+
+    monkeypatch.setattr(g4_module, "G4Storage", create_store)
+    monkeypatch.setattr(progress_module, "_JOIN_TIMEOUT_SECONDS", 0.01)
+    local = ctypes.create_string_buffer(8)
+    with _use_nixl_agent(FakeNixlAgent()):
+        core = _unstarted_g4_core(local)
+        assert not entered.is_set()
+        core._progress._startup_timeout_seconds = 0.02
+        try:
+            with pytest.raises(RuntimeError, match="initialization timed out"):
+                core.start()
+            assert entered.wait(1)
+            with pytest.raises(RuntimeError, match="thread did not stop"):
+                core.close()
+            assert not core._g4._closed
+            assert not store._closed
+            assert not core.is_quiescent()
+        finally:
+            release.set()
+            core._progress._thread.join(timeout=2)
+            core.close()
+    assert core.is_quiescent()
+    assert store._closed
+    assert store._pinned is None
+
+
+@pytest.mark.parametrize("failed_lane", [0, 1, 2])
+def test_partial_g4_startup_closes_created_lanes(monkeypatch, failed_lane):
+    stores = []
+
+    def create_store(**kwargs):
+        if len(stores) == failed_lane:
+            raise RuntimeError("storage initialization failed")
+        store = _object_store(_FakeAgent({}, f"startup-{len(stores)}"))
+        stores.append(store)
+        return store
+
+    monkeypatch.setattr(g4_module, "G4Storage", create_store)
+    local = ctypes.create_string_buffer(8)
+    with _use_nixl_agent(FakeNixlAgent()):
+        core = _unstarted_g4_core(local)
+        try:
+            with pytest.raises(RuntimeError, match="storage initialization failed"):
+                core.start()
+        finally:
+            with pytest.raises(RuntimeError, match="storage initialization failed"):
+                core.close()
+    assert core.is_quiescent()
+    assert len(stores) == failed_lane
+    assert all(store._closed and store._pinned is None for store in stores)
+
+
+@pytest.mark.parametrize("backend", ["OBJ", "DOCA_MEMOS"])
+@pytest.mark.parametrize("exists", [False, True])
+def test_object_startup_probe_queries_without_mutating(monkeypatch, backend, exists):
+    agent = _FakeAgent({}, "probe")
+    calls = []
+    params = {"custom_option": "value"}
+
+    def query(descs, queried_backend, mem_type):
+        calls.append((descs, queried_backend, mem_type))
+        return [{} if exists else None]
+
+    monkeypatch.setattr(g4_module, "nixl_agent", lambda *args: agent)
+    monkeypatch.setattr(agent, "query_memory", query)
+    g4_module._probe_backend(backend, "worker-g4", params, prefix="kvcr")
+    assert agent.backends[backend] == params
+    assert len(calls) == 1
+    descs, queried_backend, mem_type = calls[0]
+    assert (queried_backend, mem_type) == (backend, "OBJ")
+    assert descs[0][:3] == (0, 0, 0)
+    key = descs[0][3]
+    if backend == "DOCA_MEMOS":
+        assert len(bytes.fromhex(key)) == 16
+    else:
+        assert key.startswith("kvcr/worker-g4_test_")
+    assert agent.registrations == []
+    assert agent.xfers == []
+
+
+@pytest.mark.parametrize("backend", ["OBJ", "DOCA_MEMOS"])
+def test_object_startup_probe_propagates_access_errors(monkeypatch, backend):
+    agent = _FakeAgent({}, "probe")
+
+    def query(*args):
+        raise nixlBackendError("access denied")
+
+    monkeypatch.setattr(g4_module, "nixl_agent", lambda *args: agent)
+    monkeypatch.setattr(agent, "query_memory", query)
+    with pytest.raises(nixlBackendError):
+        g4_module._probe_backend(backend, "worker-g4", {}, prefix="kvcr")
+
+
+def test_startup_cleanup_releases_agents_in_chained_tracebacks() -> None:
+    class Agent:
+        pass
+
+    agents = []
+
+    def fail():
+        agent = Agent()
+        agents.append(weakref.ref(agent))
+        raise RuntimeError("registration failed")
+
+    def cleanup():
+        try:
+            fail()
+        except RuntimeError as error:
+            raise OSError("unlink failed") from error
+
+    try:
+        cleanup()
+    except OSError as error:
+        g4_module._clear_exception_frames(error)
+        assert agents[0]() is None

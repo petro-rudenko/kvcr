@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Construction and integration configuration for KVCR."""
 
+import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Protocol
 
 import msgspec
 
-from .identity import RecordError, _prefix
+from .identity import _storage_prefix
 from .types import (
     BlockKey,
     InventoryEvent,
@@ -38,12 +39,12 @@ def _validate_pool_layouts(pool_layouts: PoolBlockLayouts) -> None:
         raise ValueError("pool_layouts cannot use an empty name with multiple pools")
 
 
-def _validate_storage_prefix(prefix: object) -> str:
-    """Return a prefix that can be stored on ``SharedBlockId``."""
-    try:
-        return _prefix(prefix)
-    except RecordError as error:
-        raise ValueError(str(error)) from error
+def _string_map(options: Mapping[str, str]) -> dict[str, str]:
+    if not isinstance(options, Mapping) or any(
+        type(key) is not str or type(value) is not str for key, value in options.items()
+    ):
+        raise TypeError("backend options must map strings to strings")
+    return dict(options)
 
 
 class LocalDramOptions(msgspec.Struct, frozen=True):
@@ -75,8 +76,8 @@ class G4FileOptions(msgspec.Struct, frozen=True, kw_only=True):
     """Shared filesystem G4 reads through a NIXL file backend.
 
     ``root`` is the mounted directory. Block hashes are mapped under it and are
-    not the file path. ``prefix`` becomes ``SharedBlockId.prefix`` and the first
-    directory under ``root``; empty omits that directory. Files hold the raw
+    not the file path. The required ``prefix`` becomes ``SharedBlockId.prefix``
+    and the first directory under ``root``. Files hold the raw
     payload under
     ``<prefix>/<version>/<block size>/<4 hex>/<4 hex>/<hash tail>``, with no
     header. The runner obtains the size from its pool; standalone G4Storage
@@ -84,7 +85,7 @@ class G4FileOptions(msgspec.Struct, frozen=True, kw_only=True):
     """
 
     root: Path
-    prefix: str = ""
+    prefix: str
     backend: str = "POSIX"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
     # O_DIRECT for both POSIX reads and writes. Other file backends reject it.
@@ -93,11 +94,16 @@ class G4FileOptions(msgspec.Struct, frozen=True, kw_only=True):
     def __post_init__(self) -> None:
         if not isinstance(self.root, Path):
             raise TypeError("G4 file root must be a path")
-        _validate_storage_prefix(self.prefix)
+        _storage_prefix(self.prefix)
+        if type(self.backend) is not str or not self.backend:
+            raise ValueError("G4 file backend must be non-empty")
+        _string_map(self.backend_options)
         if type(self.use_direct_io) is not bool:
             raise ValueError("use_direct_io must be a boolean")
         if self.use_direct_io and self.backend != "POSIX":
             raise ValueError("use_direct_io requires the POSIX file backend")
+        if self.use_direct_io and not getattr(os, "O_DIRECT", 0):
+            raise ValueError("use_direct_io requires O_DIRECT support")
 
 
 class G4ObjectOptions(msgspec.Struct, frozen=True, kw_only=True):
@@ -105,8 +111,8 @@ class G4ObjectOptions(msgspec.Struct, frozen=True, kw_only=True):
 
     ``endpoint`` is passed as NIXL ``endpoint_override``. ``accelerated`` is
     forwarded as the OBJ ``accelerated`` flag and is not probed from here.
-    ``prefix`` becomes ``SharedBlockId.prefix`` and the first object-key
-    segment; empty omits that segment. Keys include a format version and block
+    The required ``prefix`` becomes ``SharedBlockId.prefix`` and the first
+    object-key segment. Keys include a format version and block
     size. The runner obtains the size from its pool; standalone G4Storage
     requires ``block_size_bytes``.
     """
@@ -115,15 +121,15 @@ class G4ObjectOptions(msgspec.Struct, frozen=True, kw_only=True):
     endpoint: str
     access_key: str
     secret_key: str
+    prefix: str
     region: str = ""
-    prefix: str = ""
     session_token: str = ""
     accelerated: bool = False
     backend: str = "OBJ"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        _validate_storage_prefix(self.prefix)
+        _storage_prefix(self.prefix)
 
     def __repr__(self) -> str:
         # Keep credentials out of logs, traces and error messages.
@@ -137,7 +143,7 @@ class G4ObjectOptions(msgspec.Struct, frozen=True, kw_only=True):
 class G4DocaMemosOptions(msgspec.Struct, frozen=True, kw_only=True):
     """Raw G4 payloads on an NVMe KV device through the NIXL DOCA_MEMOS backend.
 
-    ``device_name`` is the NVMe KV device path. ``prefix`` is the first
+    ``device_name`` is the NVMe KV device path. The required ``prefix`` is the first
     segment of the block name. Device keys are 16 bytes: kvcr derives each key
     from the block name, so ``convert_key_to_128bit`` is not needed.
     ``DRAM_SEG`` buffers (the G2 pool and framework CPU destinations) must be
@@ -145,14 +151,14 @@ class G4DocaMemosOptions(msgspec.Struct, frozen=True, kw_only=True):
     """
 
     device_name: str
-    prefix: str = ""
+    prefix: str
     num_tasks: int | None = None
     nguid: str = ""
     backend: str = "DOCA_MEMOS"
     backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        _validate_storage_prefix(self.prefix)
+        _storage_prefix(self.prefix)
 
 
 class G4Options(msgspec.Struct, frozen=True, kw_only=True):

@@ -305,9 +305,18 @@ def test_g4_config_round_trip_and_tier_validation(tmp_path) -> None:
         G4Options(
             file=G4FileOptions(root=tmp_path, prefix="tenant-a", use_direct_io=True),
             max_cached_keys=8,
+            max_query_keys=7,
+            max_read_batch=2,
+            max_inflight_reads=1,
+            max_persisted_keys=9,
             max_pending_queries=2,
+            max_pending_query_keys=10,
             max_pending_fills=3,
+            max_pending_read_bytes=4096,
             max_inflight_writes=4,
+            spill_ahead_blocks=1,
+            direct_delivery=False,
+            trust_own_writes=True,
             poll_interval_seconds=0.25,
         ),
         G4Options(
@@ -332,25 +341,32 @@ def test_g4_config_round_trip_and_tier_validation(tmp_path) -> None:
             assert restored.file.root == options.file.root.expanduser().resolve()
             assert restored.file.prefix == options.file.prefix
             assert restored.file.use_direct_io is options.file.use_direct_io
-        else:
-            assert restored == options
+        for field in options.__struct_fields__:
+            if field != "file":
+                assert getattr(restored, field) == getattr(options, field), field
         with pytest.raises(ValueError, match="one pool"):
             _TierConfig([("full", 4096), ("other", 4096)], None, g4=wire)
     with pytest.raises(ValueError, match="exactly one"):
         _G4Config()
+    with pytest.raises(ValueError, match="prefix"):
+        _G4Config(file_root=str(tmp_path))
     with pytest.raises(ValueError, match="absolute"):
-        _G4Config(file_root="relative")
+        _G4Config(file_root="relative", file_prefix="kvcr")
     with pytest.raises(ValueError, match="max_pending_fills"):
-        _G4Config(file_root=str(tmp_path), max_pending_fills=0)
+        _G4Config(file_root=str(tmp_path), file_prefix="kvcr", max_pending_fills=0)
 
 
 def test_g4_claim_normalizes_equivalent_backend_defaults(tmp_path) -> None:
-    plain = G4Options(file=G4FileOptions(root=tmp_path))
+    plain = G4Options(file=G4FileOptions(prefix="kvcr", root=tmp_path))
     explicit = G4Options(
-        file=G4FileOptions(root=tmp_path, backend_options={"use_aio": "true"})
+        file=G4FileOptions(
+            root=tmp_path, prefix="kvcr", backend_options={"use_aio": "true"}
+        )
     )
     different = G4Options(
-        file=G4FileOptions(root=tmp_path, backend_options={"use_uring": "true"})
+        file=G4FileOptions(
+            root=tmp_path, prefix="kvcr", backend_options={"use_uring": "true"}
+        )
     )
     plain_wire = _G4Config.from_options(plain)
     explicit_wire = _G4Config.from_options(explicit)

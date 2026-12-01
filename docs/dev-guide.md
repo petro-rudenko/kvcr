@@ -174,18 +174,21 @@ from kvcr.config import G4FileOptions, G4Options, KVCRBackendConfigs
 backend_configs = KVCRBackendConfigs(
     local_dram=local_dram,
     g4=G4Options(
-        file=G4FileOptions(root=Path("/mnt/kvcr-g4")),
+        file=G4FileOptions(root=Path("/mnt/kvcr-g4"), prefix="model-layout"),
     ),
 )
 ```
 
-The runner requires one local DRAM pool. Each stored block is one contiguous
-host block, and its payload must be the same length as the pool slot. A block
-is identified by its hash, a `BlockKey`. File and OBJ payloads have no header.
+G4 uses one contiguous block layout. Spilling and staged reads use one local
+DRAM pool with the same block size. A runner with file storage and framework
+DRAM alone can read directly into a registered, contiguous CPU destination.
+A block is identified by its hash, a `BlockKey`. File and OBJ payloads have no
+header.
 File names are `<root>/<prefix>/<version>/<block size>/` plus the `DIR_LAYOUT`
 slices of the block-key hash (`2b:2b:` by default). Object names are
-`<prefix>/raw-v1/<block size>/...`. An empty prefix omits that segment. The
-prefix is `SharedBlockId.prefix`. Different sizes never share a path.
+`<prefix>/raw-v1/<block size>/...`. Set a non-empty compatibility prefix for
+file, object, or DOCA_MEMOS storage. Compatible workers use the same prefix,
+including after restarts.
 
 Reads, writes, and presence checks run on separate workers with separate NIXL
 agents. A slow read does not hold the check or write lane. A load posts up to
@@ -263,7 +266,9 @@ scratch buffers. For example:
 
 ```python
 g4 = G4Options(
-    file=G4FileOptions(root=Path("/mnt/lustre/kvcr"), use_direct_io=True),
+    file=G4FileOptions(
+        root=Path("/mnt/lustre/kvcr"), prefix="model-layout", use_direct_io=True
+    ),
     max_inflight_writes=64,
     trust_own_writes=True,  # This owner retains immutable G4 payloads.
 )
@@ -308,7 +313,7 @@ from kvcr.config import G4FileOptions
 store = G4Storage(
     agent_name="worker-0-g4",
     block_size_bytes=4096,
-    file=G4FileOptions(root=Path("/mnt/kvcr-g4")),
+    file=G4FileOptions(root=Path("/mnt/kvcr-g4"), prefix="model-layout"),
 )
 ```
 
@@ -316,14 +321,13 @@ File storage uses `G4FileOptions`:
 
 | Field | Meaning |
 | --- | --- |
-| `root` | Mounted shared directory. Startup registers the resolved path in path mode as `ro:<root>` on device id 0. A path NIXL cannot open, including a missing path, fails startup with `nixlBackendError`. On the progress thread, a separate file client named `{nixl_agent_name}-g4` registers `<root>/{nixl_agent_name}-g4_test` as `rw,create:`, which creates that file, then closes the registration and deletes it. That client does not query or load blocks. A missing or unwritable root fails that create. The caller's wait is bounded by `startup_timeout_seconds`. `root` must be a `Path`. |
-| `prefix` | `SharedBlockId.prefix`: one segment of letters, digits, `_`, or `-`, or empty. It is the first directory under `root`. |
+| `root` | Mounted shared directory. Startup registers the resolved path in path mode as `ro:<root>` on device id 0. A path NIXL cannot open, including a missing path, fails startup with `nixlBackendError`. On the progress thread, a separate file client named `{nixl_agent_name}-g4` registers `<root>/{nixl_agent_name}-g4_test` as `rw,create:`, which creates that file, then closes the registration and deletes it. Startup refuses a pre-existing probe path. A missing or unwritable root fails that create. The caller's wait is bounded by `startup_timeout_seconds`. `root` must be a `Path`. |
+| `prefix` | Required namespace of 1 to 255 UTF-8 bytes using letters, digits, `_`, or `-`. It is the first directory under `root`. |
 | `backend` | NIXL file backend. `POSIX` is the verified one and the default. A missing plugin fails startup with `RuntimeError`. The worker also opens this backend on its progress agent, which does not query or load blocks. Different options on an already open backend fail startup with `ValueError`. |
 | `backend_options` | String options passed to that backend. POSIX defaults to `use_aio=true` when `use_aio`, `use_uring`, and `use_posix_aio` are all unset. |
-| `use_direct_io` | POSIX only. Default false. When true, reads and writes use `O_DIRECT`. A non-POSIX file backend rejects true. |
+| `use_direct_io` | POSIX only. Default false. When true, the startup probe, reads and writes use `O_DIRECT`. |
 
 File names are `<root>/<prefix>/<version>/<block-size-bytes>/<4 hex>/<4 hex>/<hash tail>`.
-An empty prefix omits that directory.
 `DIR_LAYOUT` (`2b:2b:`) takes the first two SHA-256 bytes as a directory, the
 next two as the next directory, and the remaining bytes as the file name.
 Each file contains exactly one raw payload, with no header. The
@@ -359,14 +363,13 @@ store = G4Storage(
 | --- | --- |
 | `bucket`, `endpoint`, `access_key`, `secret_key` | Required. Passed to the NIXL `OBJ` backend, with `endpoint` as `endpoint_override`. `bucket` is a single path segment. |
 | `region`, `session_token` | Optional OBJ parameters. Empty values are omitted. |
-| `prefix` | `SharedBlockId.prefix`: one segment of letters, digits, `_`, or `-`, or empty. It is the first object-key segment. |
+| `prefix` | Required namespace of 1 to 255 UTF-8 bytes using letters, digits, `_`, or `-`. It is the first object-key segment. |
 | `accelerated` | Forwarded as OBJ `accelerated`. |
 | `backend` | NIXL plugin name. Defaults to `OBJ`. |
 | `backend_options` | Extra string options. Omit names already passed above. `endpoint` is sent as `endpoint_override`. |
 
-Object names are `<prefix>/raw-v1/<block-size-bytes>/<hash-digest>` (the
-optional prefix is omitted when empty). Each object contains exactly one raw
-payload. The runner supplies the size from its sole G2 pool; standalone
+Object names are `<prefix>/raw-v1/<block-size-bytes>/<hash-digest>`. Each
+object contains exactly one raw payload. The runner supplies the size from its sole G2 pool; standalone
 `G4Storage` requires a positive `block_size_bytes` for OBJ. Its byte-based
 `store()` accepts only payloads of that size. Old framed objects use different
 names and are not read or migrated automatically.
@@ -403,9 +406,12 @@ header.
 
 `G4Storage` also takes `max_query_keys` (default 64, at least 1), `max_read_batch` (default 64, at least 1), `max_inflight_reads` (default 1, at least 1), and `poll_interval_seconds` (default 0.001). POSIX direct I/O is `G4FileOptions.use_direct_io`. `max_inflight_reads` controls overlapping POSIX transfers in `load_into()`; standalone `load()` processes scratch batches sequentially. `query` checks keys in batches of `max_query_keys` and does not read the KV payload. Pass a non-empty `agent_name`, or pass an existing NIXL `agent`. The selected plugin must be available on that agent.
 
-Standalone reads use `operation_timeout_seconds` (default 1 second) for transfer
-polling. Runner reads use `KVCRConfig.operation_timeout_ms`. Native metadata
-queries may take longer; on the runner they execute on the storage worker.
+Standalone reads use `operation_timeout_seconds` (default 1 second) for metadata
+checks and transfer polling. Runner reads use `KVCRConfig.operation_timeout_ms`.
+Expired reads skip metadata checks; a deadline reached during a check prevents
+later query chunks and transfers from starting. `query()` also accepts an
+optional monotonic `deadline`. A native metadata call already in progress may
+take longer; on the runner it executes on the storage worker.
 Call `G4Storage.close()` when finished. If native work or registration cleanup
 is still pending, close raises and retains the buffers; retry close after the
 backend completes. Publish blocks atomically and keep each block hash

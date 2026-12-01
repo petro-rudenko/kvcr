@@ -7,7 +7,7 @@ import random
 import socket
 import time
 from collections.abc import Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,10 +16,12 @@ from unittest.mock import patch
 import msgspec
 
 from kvcr import KVCR, KVCRBindings
+from kvcr.backends import unmanaged_storage
 from kvcr.backends.local_disk import _G3Residency
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.config import (
     G3Options,
+    G4Options,
     KVCRBackendConfigs,
     KVCRConfig,
     LocalDramOptions,
@@ -324,11 +326,14 @@ class FakeNixlAgent:
     def get_backend_params(self, backend: str) -> dict[str, str]:
         return self.backends[backend]
 
-    def register_memory(self, descs, mem_type="DRAM"):
+    def query_memory(self, descs, backend, mem_type):
+        return [None for _ in descs]
+
+    def register_memory(self, descs, mem_type="DRAM", **kwargs):
         self.registrations.append((list(descs), mem_type))
         return len(self.registrations)
 
-    def deregister_memory(self, handle):
+    def deregister_memory(self, handle, **kwargs):
         self.deregistered.append(handle)
 
     def get_agent_metadata(self) -> bytes:
@@ -599,7 +604,7 @@ def _new_kvcr(
     framework_regions: list[RegionDescriptor] | None = None,
     local_dram: LocalDramOptions | None = None,
     g3: G3Options | None = None,
-    g4=None,
+    g4: G4Options | None = None,
     inventory_sink=None,
     capacity_needed_callback=None,
     policy=None,
@@ -615,7 +620,22 @@ def _new_kvcr(
         nixl_listen_port=1,
     )
     pinning.agent_name = name
-    with _use_nixl_agent(agent):
+    # A mocked storage factory still opens a separate startup-probe agent.
+    # Keep that probe fake as well, while retaining native file tests and
+    # tests that explicitly replace the probe's agent factory.
+    fake_probe = (
+        g4 is not None
+        and g4.obj is not None
+        and not isinstance(unmanaged_storage.G4Storage, type)
+    )
+    probe_context = (
+        patch.object(
+            unmanaged_storage, "nixl_agent", lambda *_args, **_kwargs: FakeNixlAgent()
+        )
+        if fake_probe
+        else nullcontext()
+    )
+    with _use_nixl_agent(agent), probe_context:
         kvcr = KVCR(
             config,
             KVCRBindings(

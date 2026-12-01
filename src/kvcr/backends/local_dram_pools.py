@@ -785,7 +785,6 @@ class _LocalDramPools:
             if not deficient and 0 < len(self._capacity_evictions) < spill_target:
                 deficient.update(required)
 
-
         def take(
             victim: tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int],
         ) -> None:
