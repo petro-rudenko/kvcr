@@ -297,7 +297,7 @@ a failed write drops that local copy. Stored G4 blocks are kept.
 `G4Storage` can also be constructed directly for standalone queries and reads,
 as shown below. Its `load()` returns Python bytes rather than runner residency.
 
-Pass exactly one backend: a shared directory (`G4FileOptions`) or an object bucket (`G4ObjectOptions`). Callers pass block hashes. Files and objects derive their location from that hash. Bodies contain only raw payload bytes; the layout version, expected size and hash digest are part of the name. Standalone `load()` returns Python bytes from a private buffer. Runner fetches and stores transfer payloads in the pre-registered G2 pool; eligible deliveries read directly into registered framework CPU buffers. A length the backend cannot transfer fails the transfer.
+Pass exactly one backend: a shared directory (`G4FileOptions`) an object bucket (`G4ObjectOptions`), or an NVMe KV device (`G4DocaMemosOptions`, NIXL `DOCA_MEMOS`). Callers pass block hashes. Files and objects derive their location from that hash. Bodies contain only raw payload bytes; the layout version, expected size and hash digest are part of the name. Standalone `load()` returns Python bytes from a private buffer. Runner fetches and stores transfer payloads in the pre-registered G2 pool; eligible deliveries read directly into registered framework CPU buffers. A length the backend cannot transfer fails the transfer.
 
 ```python
 from pathlib import Path
@@ -370,6 +370,28 @@ payload. The runner supplies the size from its sole G2 pool; standalone
 `G4Storage` requires a positive `block_size_bytes` for OBJ. Its byte-based
 `store()` accepts only payloads of that size. Old framed objects use different
 names and are not read or migrated automatically.
+
+### DOCA_MEMOS (NVMe KV on BlueField)
+
+```python
+from kvcr.config import G4DocaMemosOptions, G4Options
+
+G4Options(memos=G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="kvcr"))
+```
+
+| Field | Meaning |
+| --- | --- |
+| `device_name` | Required NVMe KV device path. |
+| `num_tasks`, `nguid` | Optional. Forwarded to `DOCA_MEMOS` when set. |
+| `prefix` | Same rules as OBJ. Part of the key derivation. |
+| `backend`, `backend_options` | Plugin name (default `DOCA_MEMOS`) and extra string options. `convert_key_to_128bit=true` is rejected. |
+
+Device keys are 16 bytes. kvcr builds the OBJ-style name
+`<prefix>/raw-v1/<block-size-bytes>/<hash-digest>`, and the key is the first 16
+bytes of its SHA-256, passed as a 32-character hex `metaInfo`. A READ must use
+the length that was written, so no tail probe is needed, and the presence query
+returns no size. `DRAM_SEG` buffers must be hugepage-backed (the G2 pool and
+framework CPU destinations); reserve hugepages with `vm.nr_hugepages`.
 
 With the installed NIXL API, `query()` checks object presence and reports
 `size_bytes=None`; it does not discover the length from S3 HEAD. KVCR uses the

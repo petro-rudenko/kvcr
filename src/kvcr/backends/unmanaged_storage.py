@@ -39,6 +39,7 @@ from nixl import nixl_agent, nixl_agent_config, nixlBackendError
 
 from ..config import (
     G4FileOptions,
+    G4DocaMemosOptions,
     G4ObjectOptions,
     G4Options,
     _validate_storage_prefix,
@@ -368,6 +369,51 @@ class _ObjectLocator:
         return G4Availability.MISSING, "not_found"
 
 
+class _MemosLocator:
+    """DOCA_MEMOS keys: the first 16 bytes of the SHA-256 of the object name.
+
+    The device key is at most 16 bytes, so the block name used for objects is
+    hashed and passed as a 32-character hex ``metaInfo`` (default key mode).
+    """
+
+    mem_type = "OBJ"
+    size_required = False
+    # A READ fails unless the stored value length equals the buffer length.
+    tail_probe = False
+
+    def __init__(self, prefix: str, block_size_bytes: int | None) -> None:
+        self.block_size_bytes = _raw_block_size("DOCA_MEMOS", block_size_bytes)
+        self._prefix = _validate_storage_prefix(prefix)
+
+    def block_id(self, key: BlockKey) -> SharedBlockId:
+        return _shared_block_id(self._prefix, key, self.block_size_bytes)
+
+    def location(self, key: BlockKey) -> str:
+        block_id = self.block_id(key)
+        name = "/".join(
+            part
+            for part in (
+                block_id.prefix,
+                _RAW_LAYOUT,
+                str(block_id.block_size_bytes),
+                hashlib.sha256(block_id.block_key).hexdigest(),
+            )
+            if part
+        )
+        return hashlib.sha256(name.encode()).digest()[:16].hex()
+
+    def read_meta(self, key: BlockKey) -> str:
+        return self.location(key)
+
+    def reachable(self) -> bool:
+        return True
+
+    def absent(self, key: BlockKey) -> tuple[G4Availability, str]:
+        # A missing key is a None query result. Errors fail the whole batch.
+        del key
+        return G4Availability.MISSING, "not_found"
+
+
 class _CheckBreaker:
     """Skip G4 while presence checks keep failing or hanging.
 
@@ -441,6 +487,7 @@ class G4Storage:
         agent_name: str = "",
         file: G4FileOptions | None = None,
         obj: G4ObjectOptions | None = None,
+        memos: G4DocaMemosOptions | None = None,
         agent: Any | None = None,
         max_query_keys: int = _DEFAULT_MAX_QUERY_KEYS,
         max_read_batch: int = _DEFAULT_MAX_READ_BATCH,
@@ -451,8 +498,8 @@ class G4Storage:
         poll_interval_seconds: float = _DEFAULT_POLL_INTERVAL_SECONDS,
     ) -> None:
         self._max_record_bytes = max_record_bytes
-        if sum(source is not None for source in (file, obj)) != 1:
-            raise ValueError("configure exactly one of file or object storage")
+        if sum(source is not None for source in (file, obj, memos)) != 1:
+            raise ValueError("configure exactly one of file, object or memos storage")
         if type(max_query_keys) is not int or max_query_keys < 1:
             raise ValueError("max_query_keys must be a positive integer")
         if type(max_read_batch) is not int or max_read_batch < 1:
@@ -483,11 +530,15 @@ class G4Storage:
             params = _file_backend_params(file)
             backend = file.backend
             mount = Path(file.root).expanduser().resolve()
-            locator: _FileLocator | _ObjectLocator = _FileLocator(
+            locator: _FileLocator | _ObjectLocator | _MemosLocator = _FileLocator(
                 mount,
                 block_size_bytes,
                 file.prefix,
             )
+        elif memos is not None:
+            params = _memos_backend_params(memos)
+            backend = memos.backend
+            locator = _MemosLocator(memos.prefix, block_size_bytes)
         else:
             assert obj is not None
             params = _object_backend_params(obj)
@@ -1695,6 +1746,30 @@ def _object_backend_params(options: G4ObjectOptions) -> dict[str, str]:
     return params
 
 
+def _memos_backend_params(options: G4DocaMemosOptions) -> dict[str, str]:
+    if type(options.backend) is not str or not options.backend:
+        raise ValueError("G4 memos backend must be non-empty")
+    if type(options.device_name) is not str or not options.device_name:
+        raise ValueError("G4 memos device_name must be non-empty")
+    extra = _string_map(options.backend_options)
+    params = {"device_name": options.device_name}
+    if options.num_tasks is not None:
+        if type(options.num_tasks) is not int or options.num_tasks < 1:
+            raise ValueError("G4 memos num_tasks must be a positive integer")
+        params["num_tasks"] = str(options.num_tasks)
+    if options.nguid:
+        if type(options.nguid) is not str:
+            raise ValueError("G4 memos nguid must be a string")
+        params["nguid"] = options.nguid
+    if set(params) & set(extra):
+        raise ValueError("G4 memos backend options repeat configured fields")
+    if extra.get("convert_key_to_128bit", "false").lower() == "true":
+        # Keys are already hex; hashing them again would change the key.
+        raise ValueError("G4 memos requires convert_key_to_128bit to be false")
+    params.update(extra)
+    return params
+
+
 def _open_backend(agent: Any, backend: str, params: dict[str, str]) -> None:
     if backend not in agent.get_plugin_list():
         raise RuntimeError(f"NIXL {backend} plugin is not available")
@@ -1786,6 +1861,7 @@ class _G4:
                 agent_name=f"{kvcr.nixl_agent_name}-g4-{lane}",
                 file=options.file,
                 obj=options.obj,
+                memos=options.memos,
                 max_query_keys=options.max_query_keys,
                 max_read_batch=options.max_read_batch,
                 max_inflight_reads=options.max_inflight_reads,

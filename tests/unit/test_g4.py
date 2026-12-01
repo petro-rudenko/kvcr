@@ -43,6 +43,7 @@ from kvcr.backends.unmanaged_storage import (
 )
 from kvcr.config import (
     G4FileOptions,
+    G4DocaMemosOptions,
     G4ObjectOptions,
     G4Options,
     KVCRBackendConfigs,
@@ -94,7 +95,7 @@ class _FakeAgent:
         self._active_meta = ""
 
     def get_plugin_list(self) -> list[str]:
-        return ["POSIX", "OBJ"]
+        return ["POSIX", "OBJ", "DOCA_MEMOS"]
 
     def create_backend(self, backend: str, params: dict[str, str]) -> None:
         self.backends[backend] = dict(params)
@@ -3282,3 +3283,33 @@ def test_stuck_check_answers_new_keys_without_queueing(monkeypatch) -> None:
     # The late finish is not counted as a success, so the failure stands.
     assert g4._breaker._failures == 1
     assert runner.query((queued,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+
+
+def test_g4_memos_options_and_locator() -> None:
+    memos = G4DocaMemosOptions(device_name="/dev/nvme0n1", prefix="kv", num_tasks=64)
+    with pytest.raises(ValueError, match="exactly one"):
+        G4Options()
+    with pytest.raises(ValueError, match="exactly one"):
+        G4Options(memos=memos, file=G4FileOptions(root=Path("/tmp")))
+    G4Options(memos=memos)
+
+    storage = G4Storage(
+        memos=memos, agent=_FakeAgent({}, "fake"), block_size_bytes=4096
+    )
+    assert storage._backend == "DOCA_MEMOS"
+    assert storage._backend_params == {"device_name": "/dev/nvme0n1", "num_tasks": "64"}
+    key = BlockKey(b"hash")
+    location = storage.location(key)
+    assert len(location) == 32 and int(location, 16) >= 0
+    assert location == storage.location(key)
+    assert location != storage.location(BlockKey(b"other"))
+
+    with pytest.raises(ValueError, match="convert_key_to_128bit"):
+        G4Storage(
+            memos=G4DocaMemosOptions(
+                device_name="/dev/nvme0n1",
+                backend_options={"convert_key_to_128bit": "true"},
+            ),
+            agent=_FakeAgent({}, "fake"),
+            block_size_bytes=4096,
+        )

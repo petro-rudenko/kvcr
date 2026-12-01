@@ -134,6 +134,27 @@ class G4ObjectOptions(msgspec.Struct, frozen=True, kw_only=True):
         )
 
 
+class G4DocaMemosOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """Raw G4 payloads on an NVMe KV device through the NIXL DOCA_MEMOS backend.
+
+    ``device_name`` is the NVMe KV device path. ``prefix`` is the first
+    segment of the block name. Device keys are 16 bytes: kvcr derives each key
+    from the block name, so ``convert_key_to_128bit`` is not needed.
+    ``DRAM_SEG`` buffers (the G2 pool and framework CPU destinations) must be
+    hugepage-backed. ``num_tasks`` and ``nguid`` are forwarded when set.
+    """
+
+    device_name: str
+    prefix: str = ""
+    num_tasks: int | None = None
+    nguid: str = ""
+    backend: str = "DOCA_MEMOS"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _validate_storage_prefix(self.prefix)
+
+
 class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     """Shared G4 storage. Each block is identified by its hash.
 
@@ -143,6 +164,7 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
 
     file: G4FileOptions | None = None
     obj: G4ObjectOptions | None = None
+    memos: G4DocaMemosOptions | None = None
     max_query_keys: int = 64
     # Blocks read by one NIXL transfer. A larger load is split into transfers.
     max_read_batch: int = 64
@@ -163,8 +185,8 @@ class G4Options(msgspec.Struct, frozen=True, kw_only=True):
     poll_interval_seconds: float = 0.001
 
     def __post_init__(self) -> None:
-        if sum(source is not None for source in (self.file, self.obj)) != 1:
-            raise ValueError("configure exactly one G4 file or object source")
+        if sum(source is not None for source in (self.file, self.obj, self.memos)) != 1:
+            raise ValueError("configure exactly one G4 file, object or memos source")
         for name in (
             "max_query_keys",
             "max_read_batch",

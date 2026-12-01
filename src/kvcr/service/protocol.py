@@ -24,6 +24,7 @@ from ..backends.unmanaged_storage import _normalize_g4_file_backend_options
 from ..config import (
     G3Options,
     G4FileOptions,
+    G4DocaMemosOptions,
     G4ObjectOptions,
     G4Options,
     LocalDramOptions,
@@ -76,6 +77,7 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     file_prefix: str = ""
     file_use_direct_io: bool = False
     obj: G4ObjectOptions | None = None
+    memos: G4DocaMemosOptions | None = None
     max_query_keys: int = 64
     max_cached_keys: int = 4096
     max_pending_queries: int = 16
@@ -102,6 +104,7 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             file_prefix=file.prefix if file else "",
             file_use_direct_io=file.use_direct_io if file else False,
             obj=options.obj,
+            memos=options.memos,
             max_query_keys=options.max_query_keys,
             max_cached_keys=options.max_cached_keys,
             max_pending_queries=options.max_pending_queries,
@@ -124,6 +127,7 @@ class _G4Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
                 else None
             ),
             obj=self.obj,
+            memos=self.memos,
             max_query_keys=self.max_query_keys,
             max_cached_keys=self.max_cached_keys,
             max_pending_queries=self.max_pending_queries,
