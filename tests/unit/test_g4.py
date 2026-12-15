@@ -7,7 +7,6 @@ import logging
 import os
 import queue
 import re
-import socket
 import threading
 import time
 import uuid
@@ -1065,16 +1064,13 @@ def _pools_runner(root: Path, buffers: dict, *, events=None, pools=_POOLS, **opt
 
     Returns the runner, its agent name and the G2 buffers, which must outlive it.
     """
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
     name = f"g4-pools-{uuid.uuid4().hex[:8]}"
     g2 = {label: ctypes.create_string_buffer(size) for label, size in pools}
     runner = KVCR(
         KVCRConfig(
             name,
             list(pools),
-            nixl_listen_port=port,
+            nixl_listen_port=0,
             operation_timeout_ms=30000,
             abandon_timeout_ms=60000,
             enable_telemetry=True,
@@ -2048,15 +2044,12 @@ def test_spilled_block_is_fetched_by_a_new_process(tmp_path) -> None:
         return result
 
     def new_runner(pool, region, count):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
         name = f"g4-roundtrip-{uuid.uuid4().hex[:8]}"
         runner = KVCR(
             KVCRConfig(
                 name,
                 [("", _SIZE)],
-                nixl_listen_port=port,
+                nixl_listen_port=0,
                 operation_timeout_ms=30000,
                 abandon_timeout_ms=60000,
             ),
