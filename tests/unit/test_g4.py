@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import logging
 import os
+import queue
 import re
 import socket
 import threading
@@ -48,7 +49,7 @@ from kvcr.identity import KV_VERSION, SharedBlockId
 from kvcr.policy import G4FIFOPolicy, G4LRUPolicy
 from kvcr.runtime import core as kvcr_core
 from kvcr.runtime import progress as kvcr_progress
-from kvcr.runtime.progress import _MemDescriptor
+from kvcr.runtime.progress import _MemDescriptor, _TransferRef
 from kvcr.types import (
     BlockKey,
     BlockMeta,
@@ -56,6 +57,7 @@ from kvcr.types import (
     InventoryEvent,
     KVCRStartupError,
     MemoryRef,
+    OpEntryStatus,
     PlacementAction,
     QueryStatus,
     RegionDescriptor,
@@ -2302,12 +2304,22 @@ def test_failing_storage_opens_the_breaker_and_skips_g4(tmp_path) -> None:
         ("poll_interval_seconds", 0),
         ("poll_interval_seconds", float("inf")),
         ("breaker_failures", -1),
+        ("breaker_failures", True),
+        ("breaker_failures", 1.5),
+        ("breaker_failures", "1"),
         ("breaker_min_backoff_seconds", 0),
         ("slow_query_log_seconds", 0),
         ("slow_query_log_seconds", -1),
         ("slow_query_log_seconds", True),
         ("slow_query_log_seconds", float("nan")),
         ("slow_query_log_seconds", float("inf")),
+        ("breaker_min_backoff_seconds", -1.0),
+        ("breaker_min_backoff_seconds", float("nan")),
+        ("breaker_min_backoff_seconds", True),
+        ("breaker_min_backoff_seconds", "1"),
+        ("breaker_max_backoff_seconds", 0),
+        ("breaker_max_backoff_seconds", float("inf")),
+        ("breaker_max_backoff_seconds", float("nan")),
     ],
 )
 def test_g4_read_options_reject_invalid_values(tmp_path, name, value) -> None:
@@ -3134,3 +3146,825 @@ def test_deposit_phase_timers_are_off_without_telemetry(tmp_path) -> None:
         assert _complete(kvcr, kvcr.deposit({key: [_mem_descriptor(0)]}))[key].success
         [copy] = copies
         assert copy.requested_at is copy.started_at is copy.transfer_done_at is None
+
+
+# Storage stalls, read expiry and mount loss.
+
+
+def _fetchable(kvcr, *keys: BlockKey) -> None:
+    kvcr.query(keys)
+    _poll_until(
+        kvcr,
+        lambda _: (
+            kvcr.query(keys) == [(QueryStatus.FETCHABLE, CacheTier.G4)] * len(keys)
+        ),
+    )
+
+
+def _only(readers: dict):
+    """Return the one reader of a G4 set up with a single block size."""
+    (reader,) = readers.values()
+    return reader
+
+
+def _capture_events(monkeypatch, g4) -> Counter[str]:
+    """Count G4 events as they are raised; each poll flushes ``_events``."""
+    events: Counter[str] = Counter()
+    record = g4._event
+
+    def counted(reason: str, count: int = 1) -> None:
+        if reason:
+            with g4._telemetry_lock:
+                events[reason] += count
+        record(reason, count)
+
+    monkeypatch.setattr(g4, "_event", counted)
+    return events
+
+
+def _g4_clock(monkeypatch) -> list[float]:
+    """Drive the time G4 reads; advance it by changing the single element."""
+    now = [100.0]
+    monkeypatch.setattr(
+        unmanaged_storage,
+        "time",
+        SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep),
+    )
+    return now
+
+
+def _hold_first_load(monkeypatch, reader):
+    """Block the first load_into on ``reader`` until released."""
+    entered, release = threading.Event(), threading.Event()
+    original = reader.load_into
+    calls: list[tuple[BlockKey, ...]] = []
+
+    def held(slots, deadline, **kwargs):
+        calls.append(tuple(key for key, _address, _length in slots))
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+        return original(slots, deadline, **kwargs)
+
+    monkeypatch.setattr(reader, "load_into", held)
+    return entered, release, calls
+
+
+def test_queued_read_past_its_deadline_is_cancelled_behind_a_hung_read(
+    tmp_path, monkeypatch
+) -> None:
+    hung, queued = BlockKey(b"hung"), BlockKey(b"queued")
+    _put_file(tmp_path, hung, b"h" * _SIZE)
+    _put_file(tmp_path, queued, b"q" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = ctypes.create_string_buffer(2 * _SIZE)
+    with closing(_reader_runner(tmp_path, destination, local=pool)) as kvcr:
+        g4 = kvcr._core._g4
+        _fetchable(kvcr, hung, queued)
+        now = [0.0]
+        kvcr._core._clock = lambda: now[0]
+        entered, release, calls = _hold_first_load(
+            monkeypatch, _only(g4._read_lanes[0].readers)
+        )
+        try:
+            first = kvcr.fetch((hung,))
+            assert entered.wait(5)
+            second = kvcr.fetch((queued,))
+            now[0] = 10.0
+            done = dict(
+                _poll_until(kvcr, lambda items: {first, second} <= set(dict(items)))
+            )
+            assert done[first][hung].status is OpEntryStatus.TIMEOUT
+            assert done[second][queued].status is OpEntryStatus.TIMEOUT
+            # The queued read never reached storage; the hung one keeps its slot.
+            assert calls == [(hung,)]
+            assert [fill.abandoned for fill in g4._fills] == [True]
+            assert g4._pending_read_bytes == _SIZE
+            assert sum(lane.pending_bytes for lane in g4._read_lanes) == _SIZE
+        finally:
+            release.set()
+        _poll_until(kvcr, lambda _: not g4._fills)
+        assert g4._pending_read_bytes == 0
+        assert calls == [(hung,)]
+
+
+def test_queued_delivery_past_its_deadline_is_cancelled_behind_a_hung_read(
+    tmp_path, monkeypatch
+) -> None:
+    hung, queued = BlockKey(b"hung"), BlockKey(b"queued-direct")
+    _put_file(tmp_path, hung, b"h" * _SIZE)
+    _put_file(tmp_path, queued, b"q" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, local=pool)) as kvcr:
+        g4 = kvcr._core._g4
+        _fetchable(kvcr, hung)
+        now = [0.0]
+        kvcr._core._clock = lambda: now[0]
+        entered, release, calls = _hold_first_load(
+            monkeypatch, _only(g4._read_lanes[0].readers)
+        )
+        try:
+            kvcr.fetch((hung,))
+            assert entered.wait(5)
+            handle = kvcr.deliver({queued: [_mem_descriptor(0)]})
+            assert g4._deliveries
+            now[0] = 10.0
+            assert _complete(kvcr, handle)[queued].status is OpEntryStatus.TIMEOUT
+            assert calls == [(hung,)]
+            assert not g4._deliveries
+            assert destination.raw == bytes(_SIZE)
+        finally:
+            release.set()
+        _poll_until(kvcr, lambda _: not g4._fills)
+        assert calls == [(hung,)]
+        assert g4._pending_read_bytes == 0
+
+
+def test_expired_fill_times_out_waiters_and_keeps_the_slot_until_the_read_ends(
+    tmp_path, monkeypatch
+) -> None:
+    key = BlockKey(b"slow")
+    _put_file(tmp_path, key, b"s" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, local=pool)) as kvcr:
+        core = kvcr._core
+        g4 = core._g4
+        _fetchable(kvcr, key)
+        now = [0.0]
+        core._clock = lambda: now[0]
+        entered, release, _calls = _hold_first_load(
+            monkeypatch, _only(g4._read_lanes[0].readers)
+        )
+        try:
+            handle = kvcr.fetch((key,))
+            assert entered.wait(5)
+            now[0] = 10.0
+            assert _complete(kvcr, handle)[key].status is OpEntryStatus.TIMEOUT
+            assert [fill.abandoned for fill in g4._fills] == [True]
+            # The read may still write the slot, so it stays reserved and is
+            # never served from G2.
+            assert core._block_record_map[key].local_dram is not None
+            assert kvcr.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
+        finally:
+            release.set()
+        _poll_until(kvcr, lambda _: not g4._fills)
+        assert key not in core._block_record_map
+
+
+def test_fill_that_finished_before_its_deadline_is_not_abandoned(
+    tmp_path, monkeypatch
+) -> None:
+    key = BlockKey(b"just-in-time")
+    _put_file(tmp_path, key, b"j" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, local=pool)) as kvcr:
+        g4 = kvcr._core._g4
+        _fetchable(kvcr, key)
+        now = [0.0]
+        kvcr._core._clock = lambda: now[0]
+        events = _capture_events(monkeypatch, g4)
+        reap = g4._reap_fills
+        monkeypatch.setattr(g4, "_reap_fills", lambda: None)
+        handle = kvcr.fetch((key,))
+        fill = g4._fills[0]
+        fill.future.result(timeout=5)
+        # Done but not yet reaped when the deadline passes.
+        now[0] = 10.0
+        g4._expire_reads()
+        assert not fill.abandoned
+        assert events["read_abandoned"] == 0
+        monkeypatch.setattr(g4, "_reap_fills", reap)
+        _poll_until(kvcr, lambda items: handle in dict(items))
+
+
+def _stall_after_start(monkeypatch, reader):
+    """Hang a load on ``reader`` after its presence check, before any transfer."""
+    entered, release = threading.Event(), threading.Event()
+    original = reader._read_groups
+
+    def stuck(groups, deadline):
+        entered.set()
+        assert release.wait(5)
+        return original(groups, deadline)
+
+    monkeypatch.setattr(reader, "_read_groups", stuck)
+    return entered, release
+
+
+def test_stalled_read_lane_refuses_new_reads_and_holds_the_breaker_open(
+    tmp_path, monkeypatch
+) -> None:
+    warm, key, other = BlockKey(b"warm"), BlockKey(b"stalled"), BlockKey(b"other")
+    for block, fill in ((warm, b"w"), (key, b"s"), (other, b"o")):
+        _put_file(tmp_path, block, fill * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = ctypes.create_string_buffer(3 * _SIZE)
+    with closing(
+        _reader_runner(
+            tmp_path,
+            destination,
+            local=pool,
+            read_workers=2,
+            breaker_min_backoff_seconds=0.01,
+            breaker_max_backoff_seconds=0.01,
+        )
+    ) as kvcr:
+        g4 = kvcr._core._g4
+        kvcr._core._clock = lambda: 0.0
+        now = _g4_clock(monkeypatch)
+        monkeypatch.setattr(g4, "_operation_timeout", lambda: 0.05)
+        events = _capture_events(monkeypatch, g4)
+        _fetchable(kvcr, warm, key, other)
+        idle, stalled = (_only(lane.readers) for lane in g4._read_lanes)
+        # Idle lanes take turns: the warm read takes lane 0, the next lane 1.
+        assert _complete(kvcr, kvcr.fetch((warm,)))[warm].success
+        entered, release = _stall_after_start(monkeypatch, stalled)
+        slot = {other: [_TransferRef("target", 2, framework=False)]}
+        framework = {other: [_TransferRef("target", 0)]}
+        try:
+            handle = kvcr.fetch((key,))
+            assert entered.wait(5)
+            now[0] += 0.1
+            kvcr.poll_completed()
+            assert events["read_stalled"] == 1
+            assert idle._read_progress is None
+            assert g4._breaker.state(now[0]) == "open"
+            assert g4.start_fill(slot, float("inf")) is False
+            assert g4.start_deliver(-1, framework, float("inf")) is False
+            assert events["read_skipped_stalled"] == 2
+            # Checks can pass during the hang; many backoffs later the breaker
+            # is still open and no probe ran. The load's 1 s deadline is not
+            # reached.
+            for _ in range(5):
+                now[0] += 0.1
+                kvcr.poll_completed()
+                assert kvcr.query((BlockKey(b"new"),)) == [(QueryStatus.MISS, None)]
+            assert events["breaker_probe"] == 0
+            assert events["read_stalled"] == 1
+        finally:
+            release.set()
+        assert _complete(kvcr, handle)[key].success
+        # Once the load returns, a probe closes the breaker and reads are admitted.
+        now[0] += 0.1
+        probe = BlockKey(b"probe")
+        assert kvcr.query((probe,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+        _poll_until(kvcr, lambda _: g4._breaker.state(now[0]) == "closed")
+        assert not g4._read_stalled
+        assert _complete(kvcr, kvcr.fetch((other,)))[other].success
+        assert events["read_skipped_stalled"] == 2
+        assert events["read_skipped_breaker"] == 0
+
+
+def test_stalled_read_lane_refuses_reads_with_the_breaker_disabled(
+    tmp_path, monkeypatch
+) -> None:
+    key, other = BlockKey(b"stalled"), BlockKey(b"other")
+    _put_file(tmp_path, key, b"s" * _SIZE)
+    _put_file(tmp_path, other, b"o" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = ctypes.create_string_buffer(2 * _SIZE)
+    with closing(
+        _reader_runner(tmp_path, destination, local=pool, breaker_failures=0)
+    ) as kvcr:
+        g4 = kvcr._core._g4
+        monkeypatch.setattr(g4, "_operation_timeout", lambda: 0.05)
+        events = _capture_events(monkeypatch, g4)
+        _fetchable(kvcr, key, other)
+        entered, release = _stall_after_start(
+            monkeypatch, _only(g4._read_lanes[0].readers)
+        )
+        now = _g4_clock(monkeypatch)
+        try:
+            kvcr.fetch((key,))
+            assert entered.wait(5)
+            now[0] += 0.1
+            kvcr.poll_completed()
+            assert events["read_stalled"] == 1
+            assert g4._breaker.state(now[0]) == "closed"
+            slot = {other: [_TransferRef("target", 1, framework=False)]}
+            assert not g4.start_fill(slot, float("inf"))
+            assert events["read_skipped_stalled"] == 1
+        finally:
+            release.set()
+        _poll_until(kvcr, lambda _: not g4._fills)
+        assert not g4._stalled_read_lane(now[0])
+
+
+def test_read_lane_is_stalled_only_after_a_timeout_without_progress(
+    tmp_path, monkeypatch
+) -> None:
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination)) as kvcr:
+        g4 = kvcr._core._g4
+        monkeypatch.setattr(g4, "_operation_timeout", lambda: 0.05)
+        reader = _only(g4._read_lanes[0].readers)
+        reader._read_progress = 100.0
+        assert not g4._stalled_read_lane(100.04)
+        assert g4._stalled_read_lane(100.06)
+        # A finished storage step is progress; an idle lane is never stalled.
+        reader._read_progress = 100.05
+        assert not g4._stalled_read_lane(100.06)
+        reader._read_progress = None
+        assert not g4._stalled_read_lane(110.0)
+
+
+def test_slow_load_that_keeps_making_progress_is_not_stalled(
+    tmp_path, monkeypatch
+) -> None:
+    first, second, gone, other = (
+        BlockKey(name) for name in (b"first", b"second", b"gone", b"other")
+    )
+    for block in (first, second, gone, other):
+        _put_file(tmp_path, block, b"p" * _SIZE)
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = ctypes.create_string_buffer(4 * _SIZE)
+    with closing(
+        _reader_runner(
+            tmp_path,
+            destination,
+            local=pool,
+            max_query_keys=1,
+            max_read_batch=1,
+            max_inflight_reads=1,
+        )
+    ) as kvcr:
+        g4 = kvcr._core._g4
+        kvcr._core._clock = lambda: 0.0
+        now = _g4_clock(monkeypatch)
+        monkeypatch.setattr(g4, "_operation_timeout", lambda: 0.05)
+        events = _capture_events(monkeypatch, g4)
+        _fetchable(kvcr, first, second, gone, other)
+        # Removed after its check, so the load's own check finds it missing.
+        _block_id(gone, _SIZE).file_path(tmp_path).unlink()
+        reader = _only(g4._read_lanes[0].readers)
+        # Each storage step takes 0.6 of the timeout; the load as a whole far more.
+        steps: queue.Queue = queue.Queue()
+        pausing = [True]
+
+        def step(label: str, function):
+            def slow(*args, **kwargs):
+                if pausing[0]:
+                    now[0] += 0.03
+                    go = threading.Event()
+                    steps.put((label, go))
+                    assert go.wait(5)
+                return function(*args, **kwargs)
+
+            return slow
+
+        agent, locator = reader._agent, reader._locator
+        monkeypatch.setattr(agent, "query_memory", step("check", agent.query_memory))
+        monkeypatch.setattr(locator, "absent", step("absent", locator.absent))
+        monkeypatch.setattr(
+            reader, "_finish_read_batch", step("transfer", reader._finish_read_batch)
+        )
+        handle = kvcr.fetch((first, second, gone))
+        g4._fills[0].future.add_done_callback(lambda _: steps.put(None))
+        labels: list[str] = []
+        completed: list = []
+        later = None
+        try:
+            while (item := steps.get(timeout=5)) is not None:
+                label, go = item
+                labels.append(label)
+                try:
+                    completed.extend(kvcr.poll_completed())
+                    assert events["read_stalled"] == 0, labels
+                    if labels.count("transfer") == 2:
+                        pausing[0] = False
+                        later = kvcr.fetch((other,))
+                finally:
+                    go.set()
+        finally:
+            pausing[0] = False
+        assert labels == ["check", "check", "check", "absent", "transfer", "transfer"]
+        completed.extend(
+            _poll_until(
+                kvcr, lambda items: {handle, later} <= set(dict(completed + items))
+            )
+        )
+        done = dict(completed)
+        assert done[handle][first].success and done[handle][second].success
+        assert not done[handle][gone].success
+        assert done[later][other].success
+        assert events["read_stalled"] == 0
+        assert events["read_skipped_stalled"] == 0
+        assert reader._read_progress is None
+
+
+def test_held_breaker_extends_by_the_min_wait_and_ignores_a_passing_probe() -> None:
+    breaker = unmanaged_storage._CheckBreaker(3, 1.0, 30.0)
+    assert breaker.hold_open(0.0) == "breaker_opened"
+    breaker.begin_probe()
+    # A probe that passes while the stall is held does not close the breaker.
+    assert breaker.record(True, 0.5, probe=True) is None
+    assert breaker.state(0.5) == "open"
+    breaker.begin_probe()
+    assert breaker.record(False, 1.0, probe=True) == "breaker_reopened"
+    assert breaker.state(2.9) == "open"  # The probe wait doubled to 2 s.
+    assert breaker.hold_open(3.0) is None
+    assert breaker.state(3.9) == "open"
+    # Once the hold ends, the next probe may close it after the min wait.
+    assert breaker.state(4.0) == "probe"
+    breaker.begin_probe()
+    assert breaker.record(True, 4.0, probe=True) == "breaker_closed"
+
+
+def test_breaker_uses_the_configured_failures_and_backoff(tmp_path) -> None:
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(
+        _reader_runner(
+            tmp_path,
+            destination,
+            breaker_failures=1,
+            breaker_min_backoff_seconds=0.5,
+            breaker_max_backoff_seconds=2.0,
+        )
+    ) as kvcr:
+        breaker = kvcr._core._g4._breaker
+        assert breaker.record(False, 0.0) == "breaker_opened"
+        assert breaker.state(0.4) == "open"
+        assert breaker.state(0.5) == "probe"
+        for now in (0.5, 1.5, 3.5):
+            breaker.begin_probe()
+            breaker.record(False, now, probe=True)
+        assert breaker.state(3.5 + 1.9) == "open"
+        assert breaker.state(3.5 + 2.0) == "probe"  # Capped at 2 s.
+
+
+def _hold_checks(monkeypatch, reader):
+    """Block every presence check on ``reader`` until released."""
+    entered, release = threading.Event(), threading.Event()
+    original = reader.query
+
+    def held(keys, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(keys, **kwargs)
+
+    monkeypatch.setattr(reader, "query", held)
+    return entered, release
+
+
+def test_hung_check_opens_the_breaker_and_holds_it_until_the_call_returns(
+    tmp_path, monkeypatch
+) -> None:
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(
+        _reader_runner(
+            tmp_path,
+            destination,
+            breaker_min_backoff_seconds=0.01,
+            breaker_max_backoff_seconds=0.01,
+        )
+    ) as kvcr:
+        g4 = kvcr._core._g4
+        monkeypatch.setattr(g4, "_operation_timeout", lambda: 0.05)
+        events = _capture_events(monkeypatch, g4)
+        now = _g4_clock(monkeypatch)
+        entered, release = _hold_checks(monkeypatch, _only(g4._query_readers))
+        try:
+            stuck = BlockKey(b"stuck")
+            assert kvcr.query((stuck,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+            assert entered.wait(5)
+            now[0] += 0.1
+            kvcr.poll_completed()
+            assert events["check_stalled"] == 1
+            assert events["breaker_opened"] == 1
+            # Many backoffs pass while the call hangs: no probe, still open.
+            for _ in range(5):
+                now[0] += 1.0
+                kvcr.poll_completed()
+                assert kvcr.query((BlockKey(b"later"),)) == [(QueryStatus.MISS, None)]
+            assert events["breaker_probe"] == 0
+            assert events["check_stalled"] == 1
+        finally:
+            release.set()
+        _poll_until(kvcr, lambda _: not g4._queries)
+        assert events["breaker_closed"] == 0
+        # Once the call returns, a probe may run and close the breaker.
+        now[0] += 1.0
+        after = BlockKey(b"after")
+        assert kvcr.query((after,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+        _poll_until(kvcr, lambda _: not g4._queries)
+        assert events["breaker_probe"] == 1
+        assert events["breaker_closed"] == 1
+
+
+def test_hung_check_answers_new_keys_at_once_without_the_breaker(
+    tmp_path, monkeypatch
+) -> None:
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, breaker_failures=0)) as kvcr:
+        g4 = kvcr._core._g4
+        monkeypatch.setattr(g4, "_operation_timeout", lambda: 0.05)
+        events = _capture_events(monkeypatch, g4)
+        now = _g4_clock(monkeypatch)
+        entered, release = _hold_checks(monkeypatch, _only(g4._query_readers))
+        try:
+            hung = BlockKey(b"hung")
+            assert kvcr.query((hung,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+            assert entered.wait(5)
+            now[0] += 0.1
+            # A new check would queue behind the hung one: answer a miss now.
+            fresh = BlockKey(b"fresh")
+            assert kvcr.query((fresh,)) == [(QueryStatus.MISS, None)]
+            assert events["check_skipped_stalled"] == 1
+            assert events["breaker_opened"] == 0
+            assert fresh not in g4._querying
+        finally:
+            release.set()
+        _poll_until(kvcr, lambda _: not g4._queries)
+
+
+def test_hung_probe_keeps_the_breaker_open_until_it_returns(
+    tmp_path, monkeypatch
+) -> None:
+    destination = ctypes.create_string_buffer(_SIZE)
+    with closing(_reader_runner(tmp_path, destination, breaker_failures=1)) as kvcr:
+        g4 = kvcr._core._g4
+        monkeypatch.setattr(g4, "_operation_timeout", lambda: 0.05)
+        events = _capture_events(monkeypatch, g4)
+        now = _g4_clock(monkeypatch)
+        g4._event(g4._breaker.record(False, now[0]) or "")
+        assert events["breaker_opened"] == 1
+        now[0] += 1.0
+        entered, release = _hold_checks(monkeypatch, _only(g4._query_readers))
+        try:
+            probe = BlockKey(b"probe")
+            assert kvcr.query((probe,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+            assert entered.wait(5)
+            assert events["breaker_probe"] == 1
+            now[0] += 0.1
+            kvcr.poll_completed()
+            assert events["check_stalled"] == 1
+            assert events["breaker_reopened"] == 1
+            # Many backoffs pass while the probe hangs: no new probe, still open.
+            for _ in range(5):
+                now[0] += 30.0
+                kvcr.poll_completed()
+                assert kvcr.query((BlockKey(b"later"),)) == [(QueryStatus.MISS, None)]
+                assert g4._breaker.state(now[0]) == "open"
+            assert events["breaker_probe"] == 1
+        finally:
+            release.set()
+        _poll_until(kvcr, lambda _: not g4._queries)
+        assert events["breaker_closed"] == 0
+        # Once the probe returns, the next one closes the breaker.
+        now[0] += 30.0
+        after = BlockKey(b"after")
+        assert kvcr.query((after,)) == [(QueryStatus.FETCHING, CacheTier.G4)]
+        _poll_until(kvcr, lambda _: not g4._queries)
+        assert events["breaker_probe"] == 2
+        assert events["breaker_closed"] == 1
+
+
+_CHUNK = 64
+
+
+def _slow_check_runner(tmp_path, monkeypatch, **options):
+    destination = ctypes.create_string_buffer(_SIZE)
+    kvcr = _reader_runner(tmp_path, destination, max_query_keys=_CHUNK, **options)
+    g4 = kvcr._core._g4
+    monkeypatch.setattr(g4, "_operation_timeout", lambda: 0.2)
+    return kvcr, g4, _capture_events(monkeypatch, g4)
+
+
+def test_check_batch_with_one_call_past_the_timeout_fails(
+    tmp_path, monkeypatch
+) -> None:
+    present = BlockKey(b"present")
+    _put_file(tmp_path, present, b"p" * _SIZE)
+    kvcr, g4, events = _slow_check_runner(tmp_path, monkeypatch, breaker_failures=1)
+    now = _g4_clock(monkeypatch)
+    with closing(kvcr):
+        agent = _only(g4._query_readers)._agent
+        original = agent.query_memory
+        calls: list[int] = []
+
+        def slow_once(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                now[0] += 0.3
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(agent, "query_memory", slow_once)
+        keys = (
+            present,
+            *(BlockKey(b"o%05d" % index) for index in range(_CHUNK * 3 - 1)),
+        )
+        kvcr.query(keys)
+        # Wait without polling, so only the finished batch is judged.
+        (future,) = g4._queries
+        results = future.result(timeout=5)
+        assert len(calls) == 3
+        assert results[0].status is unmanaged_storage.G4Availability.AVAILABLE
+        assert events["check_stalled"] == 0
+        assert events["breaker_opened"] == 1
+
+
+def test_long_check_batches_of_fast_calls_are_not_stalls_or_failures(
+    tmp_path, monkeypatch
+) -> None:
+    # One worker batch holds all 80 chunks, so the batch outlasts the timeout.
+    kvcr, g4, events = _slow_check_runner(
+        tmp_path, monkeypatch, query_batch_keys=_CHUNK * 80
+    )
+    now = _g4_clock(monkeypatch)
+    with closing(kvcr):
+        agent = _only(g4._query_readers)._agent
+        original = agent.query_memory
+        calls: list[float] = []
+
+        def slow(*args, **kwargs):
+            calls.append(now[0])
+            now[0] += 0.004
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(agent, "query_memory", slow)
+        # Three batches in a row, each 80 calls of 4 ms: longer than the timeout.
+        for batch in range(3):
+            calls.clear()
+            keys = tuple(
+                BlockKey(b"b%d-%05d" % (batch, index)) for index in range(_CHUNK * 80)
+            )
+            kvcr.query(keys)
+            _poll_until(kvcr, lambda _: not g4._queries, timeout=10)
+            assert events["check_stalled"] == 0
+            assert g4._breaker.state(now[0]) == "closed"
+            assert len(calls) == 80
+            assert calls[-1] - calls[0] > 0.2
+        assert g4._breaker._failures == 0
+        assert events["check_stalled"] == 0
+        assert events["breaker_opened"] == 0
+
+
+def test_batch_split_inside_one_chunk_is_not_a_stall(tmp_path, monkeypatch) -> None:
+    kvcr, g4, events = _slow_check_runner(tmp_path, monkeypatch)
+    now = _g4_clock(monkeypatch)
+    with closing(kvcr):
+        reader = _only(g4._query_readers)
+        agent = reader._agent
+        original = agent.query_memory
+        bad = BlockKey(b"bad")
+        bad_location = reader.location(bad)
+        calls: list[float] = []
+
+        def split(descs, *args, **kwargs):
+            calls.append(now[0])
+            now[0] += 0.02
+            if any(desc[3] == bad_location for desc in descs):
+                raise nixlBackendError("batch failed")
+            return original(descs, *args, **kwargs)
+
+        monkeypatch.setattr(agent, "query_memory", split)
+        # One failing key halves the key chunk: many calls, longer than the
+        # timeout in total, each far shorter.
+        keys = (bad, *(BlockKey(b"s%05d" % index) for index in range(_CHUNK - 1)))
+        kvcr.query(keys)
+        _poll_until(kvcr, lambda _: not g4._queries, timeout=10)
+        assert len(calls) > 10
+        assert calls[-1] - calls[0] > 0.2
+        assert events["check_stalled"] == 0
+        assert events["breaker_opened"] == 0
+
+
+def test_hang_after_fast_chunks_is_still_a_stall(tmp_path, monkeypatch) -> None:
+    kvcr, g4, events = _slow_check_runner(
+        tmp_path, monkeypatch, query_batch_keys=_CHUNK * 20
+    )
+    now = _g4_clock(monkeypatch)
+    with closing(kvcr):
+        agent = _only(g4._query_readers)._agent
+        original = agent.query_memory
+        calls: list[int] = []
+        entered, release = threading.Event(), threading.Event()
+
+        def hang_once(*args, **kwargs):
+            calls.append(1)
+            now[0] += 0.004
+            if len(calls) == 11:
+                entered.set()
+                assert release.wait(5)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(agent, "query_memory", hang_once)
+        keys = tuple(BlockKey(b"m%05d" % index) for index in range(_CHUNK * 20))
+        try:
+            kvcr.query(keys)
+            assert entered.wait(5)
+            assert events["breaker_opened"] == 0
+            now[0] += 0.3
+            _poll_until(kvcr, lambda _: events["breaker_opened"] == 1, timeout=3)
+            assert len(calls) == 11
+            assert events["check_stalled"] == 1
+        finally:
+            release.set()
+        _poll_until(kvcr, lambda _: not g4._queries, timeout=10)
+
+
+def _fake_mount(monkeypatch, root: Path) -> list[bool]:
+    mounted = [True]
+    real = unmanaged_storage._is_mount_point
+
+    def is_mount_point(path, info) -> bool:
+        return mounted[0] if Path(path) == root else real(path, info)
+
+    monkeypatch.setattr(unmanaged_storage, "_is_mount_point", is_mount_point)
+    return mounted
+
+
+def _spill(g4, slot, key: BlockKey) -> set[BlockKey]:
+    source = _MemDescriptor("DRAM", ctypes.addressof(slot), _SIZE, 0)
+    item = _Write(key, source, time.monotonic() + 60, None)
+    return g4._write_batch(g4._lanes[0].agent, (item,))
+
+
+def test_dropped_mount_is_unreachable_and_nothing_lands_on_the_mountpoint(
+    tmp_path, monkeypatch
+) -> None:
+    root = tmp_path / "mnt"
+    root.mkdir()
+    mounted = _fake_mount(monkeypatch, root)
+    framework = ctypes.create_string_buffer(_SIZE)
+    slot = ctypes.create_string_buffer(b"m" * _SIZE, _SIZE)
+    with closing(_reader_runner(root, framework, local=slot)) as kvcr:
+        g4 = kvcr._core._g4
+        events = _capture_events(monkeypatch, g4)
+        assert g4._file_root_was_mount
+        probed = g4._file_identity
+        stored, spill = BlockKey(b"stored"), BlockKey(b"spill")
+        assert _spill(g4, slot, stored) == {stored}
+        _fetchable(kvcr, stored)
+        before = sorted(root.rglob("*"))
+
+        # The mountpoint left behind is another directory on the local disk.
+        mounted[0] = False
+        g4._file_identity = (probed[0] + 1, probed[1])
+        g4._available.clear()
+        kvcr.query((stored,))
+        _check_until(kvcr, stored, (QueryStatus.MISS, None))
+        assert events["check_failed"] == 1
+        with pytest.raises(OSError, match="G4 file root changed"):
+            _spill(g4, slot, spill)
+        assert sorted(root.rglob("*")) == before
+
+        # A remount is a mount point again, on whatever device.
+        mounted[0] = True
+        assert _spill(g4, slot, spill) == {spill}
+        assert g4._file_identity == probed
+        assert _block_id(spill, _SIZE).file_path(root).read_bytes() == b"m" * _SIZE
+        g4._available.clear()
+        _fetchable(kvcr, stored, spill)
+
+
+def test_mount_that_drops_during_a_write_gets_no_data(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "mnt"
+    root.mkdir()
+    mounted = _fake_mount(monkeypatch, root)
+    framework = ctypes.create_string_buffer(_SIZE)
+    slot = ctypes.create_string_buffer(b"m" * _SIZE, _SIZE)
+    with closing(_reader_runner(root, framework, local=slot)) as kvcr:
+        g4 = kvcr._core._g4
+        events = _capture_events(monkeypatch, g4)
+        probed = g4._file_identity
+        make_block_dir = unmanaged_storage._make_block_dir
+
+        def drop_after(base, directory):
+            made = make_block_dir(base, directory)
+            mounted[0] = False
+            g4._file_identity = (probed[0] + 1, probed[1])
+            return made
+
+        monkeypatch.setattr(unmanaged_storage, "_make_block_dir", drop_after)
+        assert _spill(g4, slot, BlockKey(b"racing")) == set()
+        assert events["write_rejected"] == 1
+        assert not any(path.is_file() for path in root.rglob("*"))
+
+
+def test_write_into_an_existing_directory_skips_the_check_after_mkdir(
+    tmp_path, monkeypatch
+) -> None:
+    framework = ctypes.create_string_buffer(_SIZE)
+    slot = ctypes.create_string_buffer(b"e" * _SIZE, _SIZE)
+    with closing(_reader_runner(tmp_path, framework, local=slot)) as kvcr:
+        g4 = kvcr._core._g4
+        checks: list[Path] = []
+        check_root = g4._check_root
+
+        def counted(root: Path) -> None:
+            checks.append(root)
+            check_root(root)
+
+        monkeypatch.setattr(g4, "_check_root", counted)
+        key = BlockKey(b"again")
+        # Before staging, after creating the directory, and before publishing.
+        assert _spill(g4, slot, key) == {key}
+        assert len(checks) == 3
+        checks.clear()
+        # Only a write that created a directory can have raced a dropped mount.
+        assert _spill(g4, slot, key) == {key}
+        assert len(checks) == 2
