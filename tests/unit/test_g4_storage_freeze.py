@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""G4 object storage that stops answering, through the real NIXL OBJ plugin."""
+"""G4 storage that stops answering, through the real NIXL OBJ and POSIX plugins.
+
+S3 freezes behind a TCP proxy. File storage freezes in G4's NIXL calls: reads
+stay in progress and presence queries block until the thaw.
+"""
 
 import ctypes
 import threading
@@ -32,6 +36,8 @@ _TIMEOUT_MS = 1000
 _PAST_BACKOFF_SECONDS = 1.5
 # Generous bound for one state change on a slow CI runner.
 _WAIT_SECONDS = 15.0
+# A held NIXL call gives up after this, so a broken test cannot hang the run.
+_HOLD_LIMIT_SECONDS = 60.0
 
 
 @pytest.fixture
@@ -83,13 +89,43 @@ def frozen_s3(monkeypatch):
             server.server_close()
 
 
+class _NixlFreeze:
+    """Hold G4's NIXL calls while frozen: reads stay in progress, queries block."""
+
+    def __init__(self, monkeypatch, *, reads: bool) -> None:
+        self._flowing = threading.Event()
+        self._flowing.set()
+        if reads:
+            check = nixl_agent.check_xfer_state
+
+            def held_state(agent, handle) -> str:
+                state = check(agent, handle)
+                return state if self._flowing.is_set() else "PROC"
+
+            monkeypatch.setattr(nixl_agent, "check_xfer_state", held_state)
+        else:
+            query = nixl_agent.query_memory
+
+            def held_query(agent, *args, **kwargs):
+                assert self._flowing.wait(_HOLD_LIMIT_SECONDS)
+                return query(agent, *args, **kwargs)
+
+            monkeypatch.setattr(nixl_agent, "query_memory", held_query)
+
+    def freeze(self) -> None:
+        self._flowing.clear()
+
+    def thaw(self) -> None:
+        self._flowing.set()
+
+
 @contextmanager
-def _thawed_on_exit(proxy: FreezeProxy):
+def _thawed_on_exit(freeze: FreezeProxy | _NixlFreeze):
     """Thaw before the runner closes, so a failed test does not leave reads hung."""
     try:
         yield
     finally:
-        proxy.thaw()
+        freeze.thaw()
 
 
 def _put_block(s3, obj: G4ObjectOptions, key: BlockKey, payload: bytes) -> None:
@@ -102,7 +138,7 @@ def _put_block(s3, obj: G4ObjectOptions, key: BlockKey, payload: bytes) -> None:
     s3.put_object(Bucket=obj.bucket, Key=name, Body=payload)
 
 
-def _object_runner(obj: G4ObjectOptions, destination, *, local=None):
+def _storage_runner(destination, *, local=None, **storage):
     primary = FakeNixlAgent()
     primary.state = "DONE"
     return _new_kvcr(
@@ -121,7 +157,7 @@ def _object_runner(obj: G4ObjectOptions, destination, *, local=None):
             else LocalDramOptions([("", ctypes.addressof(local), _SIZE)])
         ),
         g4=G4Options(
-            obj=obj,
+            **storage,
             breaker_min_backoff_seconds=1.0,
             breaker_max_backoff_seconds=2.0,
         ),
@@ -212,7 +248,7 @@ def test_frozen_s3_load_check_stalls_the_lane_and_opens_the_breaker(
     destination = ctypes.create_string_buffer(_SIZE)
     pool = ctypes.create_string_buffer(_SIZE)
     with (
-        closing(_object_runner(obj, destination, local=pool)) as kvcr,
+        closing(_storage_runner(destination, local=pool, obj=obj)) as kvcr,
         _thawed_on_exit(proxy),
     ):
         timeline = _Timeline(kvcr, monkeypatch)
@@ -267,7 +303,7 @@ def test_frozen_s3_check_stalls_and_opens_the_breaker(frozen_s3, monkeypatch) ->
     payload = b"checked-payload!"
     _put_block(s3, obj, present, payload)
     destination = ctypes.create_string_buffer(_SIZE)
-    with closing(_object_runner(obj, destination)) as kvcr, _thawed_on_exit(proxy):
+    with closing(_storage_runner(destination, obj=obj)) as kvcr, _thawed_on_exit(proxy):
         timeline = _Timeline(kvcr, monkeypatch)
         proxy.freeze()
         assert kvcr.query((present, absent)) == [
@@ -291,6 +327,115 @@ def test_frozen_s3_check_stalls_and_opens_the_breaker(frozen_s3, monkeypatch) ->
         assert timeline.first("breaker_probe") is None
 
         proxy.thaw()
+        thawed_at = timeline.elapsed()
+        timeline.wait(
+            lambda: (
+                kvcr.query((present, absent))
+                == [(QueryStatus.FETCHABLE, CacheTier.G4), (QueryStatus.MISS, None)]
+            ),
+            "presence after thaw",
+        )
+        assert (
+            thawed_at
+            < timeline.first("breaker_probe")
+            <= timeline.first("breaker_closed")
+        )
+        deliver = kvcr.deliver({present: [_mem_descriptor(0)]})
+        assert timeline.wait_done(deliver)[1][present].success, timeline.summary()
+        assert destination.raw == payload
+
+
+def _put_file(root, key: BlockKey, payload: bytes) -> None:
+    path = SharedBlockId(
+        version=KV_VERSION, block_key=key, block_size_bytes=len(payload), prefix="kvcr"
+    ).file_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+
+
+def test_frozen_file_read_times_out_and_opens_the_breaker(
+    tmp_path, monkeypatch
+) -> None:
+    held, other = BlockKey(b"frozen-file-read"), BlockKey(b"loaded-after-thaw")
+    payloads = {held: b"held-file-block!", other: b"thawed-file-blk!"}
+    for key, payload in payloads.items():
+        _put_file(tmp_path, key, payload)
+    freeze = _NixlFreeze(monkeypatch, reads=True)
+    destination = ctypes.create_string_buffer(_SIZE)
+    pool = ctypes.create_string_buffer(_SIZE)
+    with (
+        closing(
+            _storage_runner(destination, local=pool, root=tmp_path, prefix="kvcr")
+        ) as kvcr,
+        _thawed_on_exit(freeze),
+    ):
+        timeline = _Timeline(kvcr, monkeypatch)
+        for key in payloads:
+            kvcr.query((key,))
+            timeline.wait(
+                lambda key=key: (
+                    kvcr.query((key,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)]
+                ),
+                "presence check",
+            )
+        timeline.reset()
+        freeze.freeze()
+        fetch = kvcr.fetch((held,))
+        finished_at, results = timeline.wait_done(fetch)
+        assert results[held].status is OpEntryStatus.TIMEOUT
+        assert results[held].reason == "deadline"
+        assert _TIMEOUT_MS / 1000 - 0.05 <= finished_at < 5
+        stalled_at = timeline.wait_event("read_stalled")
+        opened_at = timeline.wait_event("breaker_opened")
+        assert _TIMEOUT_MS / 1000 - 0.05 <= stalled_at <= opened_at < 5
+        assert _breaker_query(kvcr, timeline, (other,)) == [(QueryStatus.MISS, None)]
+        deliver = kvcr.deliver({other: [_mem_descriptor(0)]})
+        assert timeline.wait_done(deliver)[1][other].status is OpEntryStatus.FAILED
+        assert timeline.first("read_skipped_stalled") is not None
+        timeline.hold(opened_at + _PAST_BACKOFF_SECONDS)
+        assert _breaker_query(kvcr, timeline, (other,)) == [(QueryStatus.MISS, None)]
+        assert timeline.first("breaker_closed") is None
+
+        freeze.thaw()
+        thawed_at = timeline.elapsed()
+        timeline.wait(
+            lambda: kvcr.query((other,)) == [(QueryStatus.FETCHABLE, CacheTier.G4)],
+            "presence after thaw",
+        )
+        assert thawed_at < timeline.first("breaker_closed")
+        deliver = kvcr.deliver({other: [_mem_descriptor(0)]})
+        assert timeline.wait_done(deliver)[1][other].success, timeline.summary()
+        assert destination.raw == payloads[other]
+
+
+def test_frozen_file_check_stalls_and_opens_the_breaker(tmp_path, monkeypatch) -> None:
+    present, absent = BlockKey(b"frozen-file-check"), BlockKey(b"never-stored")
+    payload = b"checked-file-blk"
+    _put_file(tmp_path, present, payload)
+    freeze = _NixlFreeze(monkeypatch, reads=False)
+    destination = ctypes.create_string_buffer(_SIZE)
+    with (
+        closing(_storage_runner(destination, root=tmp_path, prefix="kvcr")) as kvcr,
+        _thawed_on_exit(freeze),
+    ):
+        timeline = _Timeline(kvcr, monkeypatch)
+        freeze.freeze()
+        assert kvcr.query((present, absent)) == [
+            (QueryStatus.FETCHING, CacheTier.G4),
+            (QueryStatus.FETCHING, CacheTier.G4),
+        ]
+        stalled_at = timeline.wait_event("check_stalled")
+        opened_at = timeline.wait_event("breaker_opened")
+        assert _TIMEOUT_MS / 1000 - 0.05 <= stalled_at <= opened_at < 5
+        timeline.hold(opened_at + _PAST_BACKOFF_SECONDS)
+        fresh = BlockKey(b"asked-while-frozen")
+        assert (
+            _breaker_query(kvcr, timeline, (present, absent, fresh))
+            == [(QueryStatus.MISS, None)] * 3
+        )
+        assert timeline.first("breaker_probe") is None
+
+        freeze.thaw()
         thawed_at = timeline.elapsed()
         timeline.wait(
             lambda: (
