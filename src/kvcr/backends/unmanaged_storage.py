@@ -1329,6 +1329,33 @@ class _WriteLane:
     started: float | None = None
 
 
+_WRITE_PHASES = (
+    ("g4_write_open", "started", "placed"),
+    ("g4_write_post", "placed", "submitted"),
+    ("g4_write_wait", "submitted", "finished"),
+    ("g4_write_release", "finished", "released"),
+    ("g4_write_publish", "released", "published"),
+)
+
+
+def _write_phases(marks: dict[str, float]) -> list[tuple[str, float, float]]:
+    """Return (scope, start, end) for each write phase that has both marks."""
+    return [
+        (scope, marks[start], marks[end])
+        for scope, start, end in _WRITE_PHASES
+        if start in marks and end in marks
+    ]
+
+
+def _write_result(served: int, total: int) -> str:
+    return "success" if served == total else "partial" if served else "failed"
+
+
+def _mark(marks: dict[str, float] | None, name: str) -> None:
+    if marks is not None:
+        marks[name] = time.monotonic()
+
+
 class _G4:
     def __init__(
         self, options: G4Options, agent_name: str, kvcr: "_KVCRCore | None" = None
@@ -1553,6 +1580,8 @@ class _G4:
         self.poll_main()
         self._lanes.clear()
         self._queued.clear()
+        with self._telemetry_lock:
+            self._store_resolved_at.clear()
         for key in self._pending:
             if self._kvcr._local_dram is None:
                 self._finish_direct(key, False)
@@ -1633,6 +1662,7 @@ class _G4:
         self._events: Counter[str] = Counter()
         self._telemetry_lock = threading.Lock()
         self._timings: deque[tuple[str, float, str]] = deque()
+        self._store_resolved_at: dict[BlockKey, float] = {}
         self._read_stalled = False
         self._read_lanes: list[_ReadLane] = []
         self._next_read_lane = 0
@@ -1642,6 +1672,9 @@ class _G4:
         self._queries: dict[Future, list[BlockKey]] = {}
         self._querying: set[BlockKey] = set()
         self._query_started: dict[BlockKey, float] = {}
+        kvcr = self._kvcr
+        self._telemetry_enabled = kvcr is not None and kvcr._stats is not None
+        self._slow_query_logged_at = float("-inf")
         # The batch whose storage call has not started. Later keys join it.
         self._open_query: list[BlockKey] | None = None
         self._query_lock = threading.Lock()
@@ -1796,7 +1829,7 @@ class _G4:
         return self.query_state(keys)[0]
 
     def query_state(
-        self, keys: tuple[BlockKey, ...]
+        self, keys: tuple[BlockKey, ...], request_id: str | None = None
     ) -> tuple[set[BlockKey], set[BlockKey]]:
         """Enqueue unknown presence checks without blocking the framework.
 
@@ -1806,6 +1839,8 @@ class _G4:
         if not self._query_readers or self._stopping.is_set():
             return set(), set()
         now = time.monotonic()
+        if self._telemetry_enabled:
+            self._log_slow_checks(keys, now, request_id)
         mode = self._breaker.state(now)
         if mode == "open":
             # Storage keeps failing or hanging: report a miss, call nothing.
@@ -1888,6 +1923,55 @@ class _G4:
                     self._query_started.update((key, now) for key in take)
                     index += len(take)
         return found, unknown
+
+    def _log_slow_checks(
+        self, keys: tuple[BlockKey, ...], now: float, request_id: str | None
+    ) -> None:
+        """Log the oldest pending check among ``keys``, once per interval."""
+        slow_after = self._config.slow_query_log_seconds
+        # A key joins _query_started only when absent, so the first entry is
+        # the oldest pending check.
+        oldest = next(iter(self._query_started.values()), None)
+        if (
+            oldest is None
+            or now - oldest < slow_after
+            or now - self._slow_query_logged_at < slow_after
+        ):
+            return
+        slow_keys = 0
+        first: tuple[float, BlockKey] | None = None
+        for key in dict.fromkeys(keys):
+            started = self._query_started.get(key)
+            if started is not None and now - started >= slow_after:
+                slow_keys += 1
+                if first is None or started < first[0]:
+                    first = (started, key)
+        if first is None:
+            return
+        with self._telemetry_lock:
+            if now - self._slow_query_logged_at < slow_after:
+                return
+            self._slow_query_logged_at = now
+        logger.warning(
+            "G4 presence check pending: key_sha256=%s age_seconds=%.1f "
+            "request_id=%s slow_keys=%d",
+            hashlib.sha256(bytes(first[1])).hexdigest(),
+            now - first[0],
+            request_id,
+            slow_keys,
+        )
+
+    def _count_expired_answers(self, results: list[G4QueryResult]) -> None:
+        """Count results that replace a cached answer already past its TTL."""
+        now = time.monotonic()
+        self._event(
+            "query_answer_expired",
+            sum(
+                (previous := self._available.get(result.key)) is not None
+                and previous[1] <= now
+                for result in results
+            ),
+        )
 
     def _run_query(self, batch: list[BlockKey]) -> list[G4QueryResult]:
         readers = self._query_readers
@@ -2366,6 +2450,8 @@ class _G4:
             except Exception:
                 logger.warning("G4 presence check failed", exc_info=True)
                 results = []
+            if self._telemetry_enabled:
+                self._count_expired_answers(results)
             for result in results:
                 if result.status is G4Availability.CHECK_FAILED:
                     self._event("check_failed")
@@ -2376,6 +2462,11 @@ class _G4:
                     time.monotonic() + _QUERY_TTL_SECONDS,
                 )
                 self._available.move_to_end(result.key)
+        if self._telemetry_enabled:
+            self._event(
+                "query_key_evicted",
+                max(0, len(self._available) - self._config.max_cached_keys),
+            )
         while len(self._available) > self._config.max_cached_keys:
             self._available.popitem(last=False)
         self._reap_fills()
@@ -2623,6 +2714,8 @@ class _G4:
         return _G4_MOVE
 
     def poll_main(self) -> None:
+        core = self._kvcr
+        assert core is not None
         self._poll_reads()
         for lane in self._lanes:
             future = lane.future
@@ -2638,17 +2731,10 @@ class _G4:
             lane.batch = ()
             if lane.started is not None:
                 served = sum(item.key in published for item in batch)
+                result = _write_result(served, len(batch))
                 with self._telemetry_lock:
                     self._timings.append(
-                        (
-                            "g4_write",
-                            time.monotonic() - lane.started,
-                            "success"
-                            if served == len(batch)
-                            else "partial"
-                            if served
-                            else "failed",
-                        )
+                        ("g4_write", time.monotonic() - lane.started, result)
                     )
                 lane.started = None
             for item in batch:
@@ -2662,19 +2748,19 @@ class _G4:
             count = min(lane.capacity, ceil(len(self._queued) / (len(idle) - index)))
             if count:
                 lane.batch = tuple(self._queued.popleft() for _ in range(count))
-                lane.started = time.monotonic()
+                lane.started = core._timer()
                 # Separating the wait for a lane from the write itself tells a
                 # starved lane apart from slow storage.
                 queued = [
                     ("g4_spill_queue", lane.started - item.started, "started")
                     for item in lane.batch
-                    if item.started is not None
+                    if lane.started is not None and item.started is not None
                 ]
                 if queued:
                     with self._telemetry_lock:
                         self._timings.extend(queued)
                 lane.future = lane.executor.submit(
-                    self._write_batch, lane.agent, lane.batch
+                    self._write_batch_stamped, lane.agent, lane.batch
                 )
 
     def _recover(
@@ -2690,6 +2776,13 @@ class _G4:
         assert core is not None
         key = item.key
         core._record_transfer("g4_spill", item.started, published, 1, item.bytes)
+        if item.started is not None:
+            with self._telemetry_lock:
+                resolved_at = self._store_resolved_at.pop(key, None)
+            # Lane resolve to this poll: the wait for the main loop.
+            core._record_duration(
+                "g4_spill_handoff", resolved_at, "success" if published else "failed"
+            )
         if not published:
             self._event("write_failed")
         if core._local_dram is None:
@@ -2715,6 +2808,19 @@ class _G4:
         self._pending.remove(key)
         core._release_local_dram_sources(("g4_store", key))
 
+    def _write_batch_stamped(
+        self, agent: Any, batch: tuple[_Write, ...]
+    ) -> set[BlockKey]:
+        timed = any(item.started is not None for item in batch)
+        try:
+            return self._write_batch(agent, batch)
+        finally:
+            if timed:
+                now = time.monotonic()
+                with self._telemetry_lock:
+                    for item in batch:
+                        self._store_resolved_at[item.key] = now
+
     def _write_batch(self, agent: Any, batch: tuple[_Write, ...]) -> set[BlockKey]:
         now = time.monotonic()
         live = [item for item in batch if item.deadline > now]
@@ -2726,35 +2832,55 @@ class _G4:
         # A block that spans several pool slots stores each later slot as its own
         # object first, and slot 0, which a presence check looks for, only once
         # they all landed. A crash in between leaves a block that reads as absent.
-        tails = [
-            _Write(name, source, item.deadline, item.started)
-            for item in live
-            for name, source in item.rest
-        ]
-        landed = self._write_pieces(agent, tails) if tails else set()
-        heads = [
-            _Write(item.key, item.source, item.deadline, item.started)
-            for item in live
-            if all(name in landed for name, _source in item.rest)
-        ]
-        return self._write_pieces(agent, heads) if heads else set()
+        # Summed over pieces and targets, so each phase is one sample per batch.
+        timed = any(item.started is not None for item in live)
+        phases: Counter[str] | None = Counter() if timed else None
+        published: set[BlockKey] = set()
+        try:
+            tails = [
+                _Write(name, source, item.deadline, item.started)
+                for item in live
+                for name, source in item.rest
+            ]
+            landed = self._write_pieces(agent, tails, phases) if tails else set()
+            heads = [
+                _Write(item.key, item.source, item.deadline, item.started)
+                for item in live
+                if all(name in landed for name, _source in item.rest)
+            ]
+            if heads:
+                published = self._write_pieces(agent, heads, phases)
+        finally:
+            if phases:
+                result = _write_result(len(published), len(batch))
+                with self._telemetry_lock:
+                    self._timings.extend(
+                        (scope, elapsed, result) for scope, elapsed in phases.items()
+                    )
+        return published
 
-    def _write_pieces(self, agent: Any, live: list[_Write]) -> set[BlockKey]:
+    def _write_pieces(
+        self, agent: Any, live: list[_Write], phases: Counter[str] | None
+    ) -> set[BlockKey]:
         """Write each item as one object and return the keys that landed."""
         opts = self._config
         if opts.root is not None:
-            return self._write_target(agent, live, opts.backend, opts.prefix, "FILE")
-        published = {item.key for item in live}
-        for target in (opts.obj, opts.memos):
-            if target is not None:
-                published &= self._write_target(
-                    agent,
-                    live,
-                    target.backend,
-                    target.prefix,
-                    "OBJ",
-                    memos=isinstance(target, G4DocaMemosOptions),
-                )
+            published = self._write_target(
+                agent, live, opts.backend, opts.prefix, "FILE", phases=phases
+            )
+        else:
+            published = {item.key for item in live}
+            for target in (opts.obj, opts.memos):
+                if target is not None:
+                    published &= self._write_target(
+                        agent,
+                        live,
+                        target.backend,
+                        target.prefix,
+                        "OBJ",
+                        memos=isinstance(target, G4DocaMemosOptions),
+                        phases=phases,
+                    )
         return published
 
     def _write_target(
@@ -2766,6 +2892,7 @@ class _G4:
         memory_type: str,
         *,
         memos: bool = False,
+        phases: Counter[str] | None,
     ) -> set[BlockKey]:
         root = self._config.root if memory_type == "FILE" else None
         direct = root is not None and self._config.use_direct_io
@@ -2775,6 +2902,7 @@ class _G4:
         items: list[_Write] = []
         remote: list[tuple[int, int, int, str]] = []
         published: set[BlockKey] = set()
+        marks = {"started": time.monotonic()} if phases is not None else None
         try:
             if root is not None:
                 self._check_root(root)
@@ -2819,18 +2947,21 @@ class _G4:
                 )
                 if registration is None:
                     raise RuntimeError(f"G4 {memory_type} registration failed")
+                _mark(marks, "placed")
                 try:
                     written = self._post_and_finish(
-                        agent, backend, memory_type, items, local, remote
+                        agent, backend, memory_type, items, local, remote, marks
                     )
                 finally:
                     self._deregister(agent, registration, backend)
+                    _mark(marks, "released")
                 for item in items:
                     if item.key in written and (
                         root is None
                         or self._publish_file(root, staged[item.key], item.size)
                     ):
                         published.add(item.key)
+                _mark(marks, "published")
         finally:
             for temp, _ in staged.values():
                 try:
@@ -2839,6 +2970,9 @@ class _G4:
                     logger.warning(
                         "Could not remove G4 staging file %s", temp, exc_info=True
                     )
+            if phases is not None and marks is not None:
+                for scope, start, end in _write_phases(marks):
+                    phases[scope] += end - start
         return published
 
     def _check_root(self, root: Path) -> None:
@@ -2885,6 +3019,7 @@ class _G4:
         batch: list[_Write],
         local: list[tuple[int, int, int]],
         remote: list[tuple[int, int, int, str]],
+        marks: dict[str, float] | None,
     ) -> set[BlockKey]:
         # OBJ may report the first failed descriptor while other callbacks are
         # still using the registered buffer. Give each object its own handle,
@@ -2928,9 +3063,11 @@ class _G4:
                     # A raised post can still have submitted native I/O.
                     posted.append((indexes, handle, deadline, state))
         finally:
+            _mark(marks, "submitted")
             for indexes, handle, deadline, state in posted:
                 if self._finish_transfer(agent, handle, deadline, state, file_batch):
                     written.update(batch[i].key for i in indexes)
+            _mark(marks, "finished")
         return written
 
     def _finish_transfer(

@@ -230,10 +230,21 @@ Reads and checks use their own NIXL agents and worker threads, so a slow read do
 | `breaker_failures` | 3 | Consecutive failed checks that open the breaker. 0 disables it. |
 | `breaker_min_backoff_seconds` | 1.0 | Wait before the first probe check |
 | `breaker_max_backoff_seconds` | 30.0 | Longest wait. Each failed probe doubles it up to this. |
+| `slow_query_log_seconds` | 5.0 | With telemetry enabled, a `query()` that asks for a key whose presence check has waited (queued or running) this long logs that key's age, the query's request id and how many of its keys are this slow. At most one line per interval. Positive and finite. |
 
 While storage keeps failing or a check hangs past `operation_timeout_ms`, the breaker opens. G4 then answers `MISS` and refuses reads without calling storage. After the backoff, one probe check decides whether it closes. A read lane that makes no progress for the operation timeout also holds the breaker open and refuses new reads. A read that passes its deadline fails its waiters at once, but the transfer keeps its destination until native I/O stops.
 
-KVCR exports the `kvcr_g4_events` counter (`G4_EVENTS_METRIC`), labelled by reason, for check, read and write outcomes such as `check_failed`, `check_missing`, `breaker_opened`, `read_stalled`, `read_failed_skipped`, `write_failed`, `write_queue_expired`, `write_rejected` and `deposit_capacity_expired`. A spill that waits out its deadline counts under both `write_queue_expired` and `write_failed`. Reads record `g4_check`, `g4_read` and `g4_deliver` durations and the `g4_deliver` block and byte counters; spills record the `g4_spill` duration and counters, plus `g4_spill_queue` for the wait before a write lane picks the spill up and `g4_write` for the native write itself, which separates a starved lane from slow storage. The `kvcr_state` gauge reports `g4_pending_stores`, `g4_queued_writes` and `g4_inflight_writes` next to the read gauges.
+KVCR exports the `kvcr_g4_events` counter (`G4_EVENTS_METRIC`), labelled by reason, for check, read and write outcomes such as `check_failed`, `check_missing`, `query_answer_expired`, `query_key_evicted`, `breaker_opened`, `read_stalled`, `read_failed_skipped`, `write_failed`, `write_queue_expired`, `write_rejected` and `deposit_capacity_expired`. A spill that waits out its deadline counts under both `write_queue_expired` and `write_failed`. With telemetry enabled, `query_answer_expired` counts cached presence answers checked again after their TTL, and `query_key_evicted` counts answers dropped because the cache held more than `max_cached_keys`. With telemetry off, G4 does not track either. Reads record `g4_check`, `g4_read` and `g4_deliver` durations and the `g4_deliver` block and byte counters; spills record the `g4_spill` duration and counters, plus `g4_spill_queue` for the wait before a write lane picks the spill up and `g4_write` for the native write itself, which separates a starved lane from slow storage. The `kvcr_state` gauge reports `g4_pending_stores`, `g4_queued_writes` and `g4_inflight_writes` next to the read gauges.
+
+To see where a slow `g4_write` spends its time, each lane batch whose files or
+objects were registered also records `g4_write_open` (preparing and
+registering the files or objects), `g4_write_post` (starting the transfers),
+`g4_write_wait` (waiting for storage to finish), `g4_write_release`
+(deregistering) and `g4_write_publish` (making the written blocks visible),
+once per batch with the batch result; with both `obj` and `memos` set, or for
+a block whose later pool slots are written before slot 0, each phase is the
+sum over those writes. `g4_spill_handoff` is the time from the batch finishing
+until this block's spill is handled by `poll_completed`.
 
 Writes use the same counter: `write_rejected` for a spill this runner refused before posting a transfer, `write_queue_expired` for one that waited out its deadline in the queue, and `write_failed` for one that ended without publishing. An expired spill counts under both, since it also ends failed. `deposit_capacity_expired` counts deposited blocks dropped while waiting for a G2 slot. Spills record the `g4_spill` duration and transfer counters, and the `kvcr_state` gauges report `g4_pending_stores`, `g4_queued_writes` and `g4_inflight_writes` alongside the read depths.
 
@@ -439,6 +450,17 @@ uv run pytest \
 Enable telemetry in `KVCRConfig` and provide a framework-specific `stats_factory` through `KVCRBindings`. `get_stats()` should then expose bounded counters, gauges, and duration observations. Each call returns the current interval snapshot and starts a fresh one.
 
 The package exports metric definitions including `DURATION_METRIC`, `TRANSFER_BLOCKS_METRIC`, `TRANSFER_BYTES_METRIC`, `UNSERVED_BLOCKS_METRIC`, and `STATE_METRIC`. Framework wrappers decide how those snapshots are mapped into their metrics system.
+
+A deposit's copy into G2 records the `local_fill` duration, from the copy
+starting until the deposit is completed. Next to each `local_fill` sample, with
+the same result label, KVCR records `local_fill_wait`, from the deposit call
+until the copy starts, which is near zero unless the block waited for a free G2
+slot. When the copy was started it also records `local_fill_copy`, until the
+transfer is seen done (so it includes up to one polling interval), and
+`local_fill_handoff`, from there until `poll_completed` handles the deposit. The
+two add up to `local_fill`, short of one clock read. A deposit that expires
+while waiting for a slot records none of these; with G4 enabled,
+`deposit_capacity_expired` counts it.
 
 Validate that counters increase on both success and failure paths, byte counts agree with block geometry, timers use seconds consistently, and disabling telemetry leaves the runtime behavior unchanged.
 
